@@ -110,6 +110,47 @@ def test_leftover_egg_info_is_not_taken_for_an_install(tmp_path):
     assert not _installed(["-S"], env)
 
 
+@needs_tomllib
+def test_pixi_installs_the_package_so_the_step_modules_are_found():
+    # An editable install maps only the top-level cloud_mosaic folder, not the
+    # step folders in [tool.setuptools.package-dir], so the commands crashed with
+    # "No module named 'cloud_mosaic.step2'" in the pixi environment (#108).
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    package = config["tool"]["pixi"]["pypi-dependencies"]["cloud-removal-mosaicking"]
+    assert package["path"] == "."
+    assert package.get("editable", False) is False
+
+
+@needs_tomllib
+def test_pixi_lab_task_runs_in_the_notebook_environment():
+    # JupyterLab is only in the notebook environment; `pixi run lab` must use it (#108).
+    pixi = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pixi"]
+    assert "lab" not in pixi.get("tasks", {})
+    assert "lab" in pixi["feature"]["notebook"]["tasks"]
+    assert "jupyterlab" in pixi["feature"]["notebook"]["dependencies"]
+
+
+_FIND_DIST = ("import importlib.metadata as m, sys\n"
+              "try:\n    m.distribution('cloud-removal-mosaicking')\n"
+              "except m.PackageNotFoundError:\n    sys.exit(1)")
+
+
+def _distribution_installed():
+    """True if the package is installed, even if its step subpackages cannot be found."""
+    result = subprocess.run([sys.executable, "-c", _FIND_DIST], capture_output=True,
+                            cwd=pathlib.Path(sys.executable).parent)
+    return result.returncode == 0
+
+
+@pytest.mark.skipif(not _distribution_installed(), reason="package not installed (pip install .)")
+def test_installed_package_finds_its_step_subpackages():
+    # Fails, instead of skipping the tests below, when the package is installed
+    # but the step code cannot be imported, e.g. after an editable install (#108).
+    assert _installed(), ("cloud_mosaic.step2 cannot be imported from the installed package; "
+                          "an editable install (pip install -e .) does not map the step folders, "
+                          "use pip install . instead")
+
+
 @pytest.mark.skipif(not _installed(), reason="package not installed (pip install .)")
 @pytest.mark.parametrize("command", sorted(COMMANDS))
 def test_installed_command_shows_help(command):

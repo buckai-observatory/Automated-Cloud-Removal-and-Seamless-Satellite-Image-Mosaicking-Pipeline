@@ -61,8 +61,10 @@ on macOS (Apple silicon and Intel), Linux and Windows. Nothing else needs to
 be installed, and it does not touch other Python or conda installations.
 
 ```bash
-# install pixi once: https://pixi.sh (macOS/Linux shown; see the site for Windows)
+# install pixi once (https://pixi.sh), on macOS/Linux:
 curl -fsSL https://pixi.sh/install.sh | sh
+# or on Windows, in PowerShell:
+#   iwr -useb https://pixi.sh/install.ps1 | iex
 
 git clone https://github.com/buckai-observatory/Automated-Cloud-Removal-and-Seamless-Satellite-Image-Mosaicking-Pipeline.git cloud-mosaic
 cd cloud-mosaic
@@ -82,7 +84,10 @@ Alternatively, an administrator can
 
 Commands run inside the environment with `pixi run --locked <command>`, for
 example `pixi run --locked mosaic-step2 path/to/step2_folder`, or open a shell
-in it with `pixi shell`. A CI workflow installs this locked environment on
+in it with `pixi shell`. The `mosaic-step*` commands use a copy of the pipeline
+installed into the environment (not an editable install, which cannot map the
+step folders); `python step*.py`, the demo and the notebooks run the source in
+the clone directly. A CI workflow installs this locked environment on
 clean macOS, Windows and Linux machines and runs the tests and the demo there.
 
 **With mamba or conda** ([Miniforge](https://github.com/conda-forge/miniforge)

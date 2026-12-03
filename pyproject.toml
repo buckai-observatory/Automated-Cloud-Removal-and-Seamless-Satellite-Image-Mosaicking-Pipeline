@@ -85,11 +85,14 @@ certifi = "*"
 pip = "*"
 
 # OpenCV comes from PyPI: requirements.txt asks for opencv-python < 4.11
-# (cv2.seamlessClone changed in 4.11), and the package itself is installed
-# in editable mode so the mosaic-step2/3/4 commands work.
+# (cv2.seamlessClone changed in 4.11). The package itself is installed so the
+# mosaic-step2/3/4 commands work, but not in editable mode: an editable install
+# maps only the top-level cloud_mosaic folder, not the step folders listed in
+# [tool.setuptools.package-dir], so the commands could not find the step code
+# (#108). The step scripts, the demo and the notebooks run the source directly.
 [tool.pixi.pypi-dependencies]
 opencv-python = ">=4.5,<4.11"
-cloud-removal-mosaicking = { path = ".", editable = true }
+cloud-removal-mosaicking = { path = ".", editable = false }
 
 [tool.pixi.feature.test.dependencies]
 pytest = "*"
@@ -124,9 +127,13 @@ test = { features = ["test"], solve-group = "default" }
 notebook = { features = ["notebook", "test"], solve-group = "default" }
 
 [tool.pixi.tasks]
-# Named `lab`, not `jupyter`: a task named after an executable would shadow it.
-lab = { cmd = "jupyter lab notebooks/sentinel2_walkthrough.ipynb", description = "Open the walkthrough notebook in JupyterLab (use -e notebook)" }
 demo = { cmd = "python examples/sentinel2_demo/run_demo.py --workdir demo_output --check", description = "Run the Sentinel-2 demo of Steps 2-4" }
 
 [tool.pixi.feature.test.tasks]
 test = { cmd = "pytest", description = "Run the test suite" }
+
+# JupyterLab is only in the notebook environment, so the task lives there too:
+# `pixi run lab` then picks that environment by itself (#108).
+[tool.pixi.feature.notebook.tasks]
+# Named `lab`, not `jupyter`: a task named after an executable would shadow it.
+lab = { cmd = "jupyter lab notebooks/sentinel2_walkthrough.ipynb", description = "Open the walkthrough notebook in JupyterLab" }

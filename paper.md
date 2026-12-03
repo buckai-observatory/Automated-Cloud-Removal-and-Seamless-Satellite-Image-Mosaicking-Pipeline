@@ -13,8 +13,10 @@ authors:
     affiliation: "1, 2"
     corresponding: true
   - name: Kuo-Hsin Tseng
+    orcid: 0000-0003-3581-076X
     affiliation: 2
   - name: Fuan Tsai
+    orcid: 0000-0001-8273-083X
     affiliation: 2
   - name: Chian-Liang Liu
     affiliation: 2

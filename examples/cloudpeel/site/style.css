@@ -188,7 +188,9 @@ footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 12px
 /* Embed mode: map only, with a small bar */
 body.embed #panel { display: none; }
 body.embed main { height: 100vh; flex-direction: row; }
-body.embed #map-wrap { height: 100vh; }
+/* flex: the phone layout sets flex: none, which in this row layout would
+   collapse the map to zero width when the frame is 760 px wide or less. */
+body.embed #map-wrap { height: 100vh; flex: 1 1 auto; }
 .embed-bar {
   position: absolute; top: 10px; left: 56px; z-index: 600; display: flex; gap: 8px; align-items: center;
   background: rgba(255,255,255,.95); color: #1b1f24; padding: 6px 10px; border-radius: 10px;
@@ -197,6 +199,13 @@ body.embed #map-wrap { height: 100vh; }
 .embed-bar select { font: inherit; font-size: 13px; max-width: 46vw; }
 .embed-bar a { color: #0a7bbb; white-space: nowrap; }
 body.embed .tag-left { top: 54px; }
+/* Narrow frames (phones): keep the bar inside the frame; the link wraps to a
+   second line, so the Before tag moves down below it. */
+@media (max-width: 520px) {
+  .embed-bar { right: 10px; flex-wrap: wrap; row-gap: 4px; }
+  .embed-bar #embed-region { flex: 1 1 120px; min-width: 0; max-width: none; }
+  body.embed .tag-left { top: 78px; }
+}
 
 /* How-it-works tour */
 .tour {

@@ -10,6 +10,7 @@ Author: Hsiao-Jou Hsu
 License: MIT
 """
 
+import csv
 import glob
 import json
 import logging
@@ -54,6 +55,42 @@ def pan_scene_path(folder, name):
             return tif
     return os.path.join(folder, name, name + '_B1.DAT.raw')
 
+def pan_counterpart(name):
+    """Return the Pan scene name for candidate XS scene *name*: its number plus one.
+
+    Scene names are a start letter followed by a 7-digit scene number, e.g.
+    ``A0000101.img`` -> ``A0000102``. All seven digits are read, so numbers that
+    do not start with 0 (``A1000101``) also work, as in Step 3 (#82).
+    """
+    return name[0] + str(int(name[1:8]) + 1).zfill(7)
+
+def readable_candidates(folder):
+    """Return the candidate XS scenes (``.img``) in *folder* that can be opened.
+
+    Hidden files, such as the ``._*`` copies macOS writes on external drives,
+    are ignored. An unreadable scene is reported once and left out. If there
+    are scenes but none can be opened, stop with an error instead of finishing
+    with every cloud patch unfilled.
+    """
+    names, unreadable = [], []
+    for f in sorted(listdir(folder)):
+        path = join(folder, f)
+        if f.startswith('.') or not f.endswith('.img') or not isfile(path):
+            continue
+        try:
+            with rasterio.open(path):
+                pass
+        except rasterio.errors.RasterioIOError as error:
+            logger.warning("Candidate scene %s cannot be opened and is skipped: %s", f, error)
+            unreadable.append(f)
+            continue
+        names.append(f)
+    if unreadable and not names:
+        raise RuntimeError(
+            f"None of the {len(unreadable)} candidate scenes in {folder} can be opened "
+            f"(first: {unreadable[0]}). Check CandiImgPath in para_cld.txt and the files.")
+    return names
+
 def patch_margins(x, y, w, h, shape, pad=10):
     """Margins around a cloud bounding box, clipped to an array of *shape*.
 
@@ -77,6 +114,35 @@ def seamless_clone_over_nodata(src, dst, mask, center, nodata):
     dst[nodata]=src[nodata]
     return cv2.seamlessClone(src, dst, mask, center, cv2.NORMAL_CLONE)
 
+def raise_clipped_zeros(blended, candidate, region):
+    """Raise 8-bit Poisson results that saturated at 0 to the smallest valid step.
+
+    seamlessClone works in 8 bit and clips at 0, so a dark patch can come out
+    as 0 (nodata) in a band where the candidate has data (#51). Only those
+    pixels inside *region* change; *blended* is (bands, rows, cols) and is
+    modified in place and returned.
+    """
+    blended[(blended==0) & (candidate>0) & region]=1
+    return blended
+
+def keep_outside_nodata(blended, mosaic):
+    """Keep the mosaic's no-data (0 in every band, outside every scene) as no-data.
+
+    A cloud patch is cut from the dilated cloud mask, and the final feathering
+    mixes the filled patch with the mosaic through a blurred mask that reaches
+    further. Both can extend past the edge of the mosaic, where the mosaic is
+    0, and the fill would then write a darkened copy of the candidate outside
+    the mosaic. Cloud pixels always lie inside a scene, so this never undoes a
+    fill. *blended* and *mosaic* are (bands, rows, cols) or (rows, cols);
+    *blended* is modified in place and returned.
+    """
+    outside = (mosaic == 0) if mosaic.ndim == 2 else np.all(mosaic == 0, axis=0)
+    if blended.ndim == 2:
+        blended[outside] = 0
+    else:
+        blended[:, outside] = 0
+    return blended
+
 def image_dtype(true_bits):
     """Return the smallest unsigned storage dtype that fits the sensor bit depth."""
     if not 1 <= true_bits <= 64:
@@ -84,6 +150,28 @@ def image_dtype(true_bits):
     for storage_bits in (8, 16, 32, 64):
         if true_bits <= storage_bits:
             return 'uint' + str(storage_bits)
+
+FILL_LOG_NAME = 'fill_log.csv'
+FILL_LOG_COLUMNS = ['window', 'patch', 'candidate', 'ssim', 'clear_fraction',
+                    'filled', 'pixels', 'note', 'x_min', 'y_min', 'x_max', 'y_max']
+
+def write_fill_log(rows, path=FILL_LOG_NAME):
+    """Write the per-patch fill log (one row per candidate tried) as CSV.
+
+    Columns: ``window`` (0-based index into ``allWindow.npy``), ``patch``
+    (cloud-patch file name in the working folder, unique within a window),
+    ``candidate`` (candidate scene, empty if none passed ``ssim_threshold``),
+    ``ssim``, ``clear_fraction`` (clear share of the patch in the candidate's
+    cloud mask, empty if not reached), ``filled`` (``yes``/``no``),
+    ``pixels`` (cloud-patch pixel count), ``note`` (why a candidate was
+    not used) and ``x_min``, ``y_min``, ``x_max``, ``y_max`` (bounds of the
+    patch window in the mosaic CRS, as in the patch raster). The log is for
+    inspection only; nothing reads it back.
+    """
+    with open(path, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=FILL_LOG_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
 
 def score_candidates(candidate_files, cloud_files, candidate_folder, cloud_folder,
                      mosaic_xs, land_sea_mask, res, img_bits, excluded_scenes=()):
@@ -106,14 +194,13 @@ def score_candidates(candidate_files, cloud_files, candidate_folder, cloud_folde
             cldWin6m=Window((cld_gt[2]-mask_origin[0])/res,(mask_origin[1]-cld_gt[5])/res, width=cld_ds.width ,height=cld_ds.height  )   #full cld mask
 
             for b, k in enumerate(candidate_files):
-                with rasterio.open(join(candidate_folder, k)) as imagePool:
+                try:
+                    with rasterio.open(join(candidate_folder, k)) as imagePool:
 
-                    gt1=imagePool.transform
+                        gt1=imagePool.transform
 
-                    imgWin=Window((gt1[2]-mosaic_origin[0])/res,(mosaic_origin[1]-gt1[5])/res,  width=imagePool.width ,height=imagePool.height  )
-                    tw6mWin=Window((gt1[2]-mask_origin[0])/res,(mask_origin[1]-gt1[5])/res,  width=imagePool.width ,height=imagePool.height  )
-
-                    try:
+                        imgWin=Window((gt1[2]-mosaic_origin[0])/res,(mosaic_origin[1]-gt1[5])/res,  width=imagePool.width ,height=imagePool.height  )
+                        tw6mWin=Window((gt1[2]-mask_origin[0])/res,(mask_origin[1]-gt1[5])/res,  width=imagePool.width ,height=imagePool.height  )
 
                         ints_window=windows.intersection(imgWin, cldWin)  #big taiwan
                         ints_window_tw6m=windows.intersection(tw6mWin, cldWin6m)  #tw6m
@@ -127,40 +214,41 @@ def score_candidates(candidate_files, cloud_files, candidate_folder, cloud_folde
                         mosaic_rgb=np.dstack((mosaic_xs.read(3,window=ints_window)/img_bits, mosaic_xs.read(2,window=ints_window)/img_bits,mosaic_xs.read(1,window=ints_window)/img_bits)).astype('uint8')
                         mosaic_rgb_masked=mosaic_rgb.copy()
                         for d in range(3):
-                            mosaic_rgb_masked[:,:,d][np.where(cld==1)]=0 # hallow the cld rgb
+                            mosaic_rgb_masked[:,:,d][np.where(cld==1)]=0 # hollow the cld rgb
 
                         bigImg2gray=cv2.cvtColor(mosaic_rgb,cv2.COLOR_RGB2GRAY)
-                        bigImg2gray[np.where(cld==1)]=0# hallow the cld gray
+                        bigImg2gray[np.where(cld==1)]=0# hollow the cld gray
 
                         imgrgb= np.dstack((imagePool.read(3,window=write_window)/img_bits, imagePool.read(2,window=write_window)/img_bits,imagePool.read(1,window=write_window)/img_bits)).astype('uint8')
                         imgRGB=imgrgb.copy()
                         for d in range(3):
-                            imgRGB[:,:,d][np.where(cld==1)]=0 # hallow the cld rgb
+                            imgRGB[:,:,d][np.where(cld==1)]=0 # hollow the cld rgb
 
 
                         tw6mMask=land_sea_mask.read(1,window=ints_window_tw6m)
 
+                        mosaic_rgb_masked[tw6mMask==0]=0
                         imgRGB[tw6mMask==0]=0
 
 
-                        ssim[b,a]=  structural_similarity(mosaic_rgb_masked, imgRGB, channel_axis=-1,data_range=255,K1=0.01,K2=0.03) if cld_window==cldWin else structural_similarity(mosaic_rgb_masked, imgRGB, channel_axis=-1,data_range=255,K1=0.01,K2=0.03)-0.05
+                        ssim[b,a]=  structural_similarity(mosaic_rgb_masked, imgRGB, channel_axis=-1,data_range=255,K1=0.01,K2=0.03) if ints_window==cldWin else structural_similarity(mosaic_rgb_masked, imgRGB, channel_axis=-1,data_range=255,K1=0.01,K2=0.03)-0.05
 
                         if np.all(mosaic_rgb_masked[:]==0) and np.all(imgRGB[:]==0):#to exclude the image which only contains 0.
                             ssim[b,a]=-3
                         if np.all(imgRGB[cld==0]==0):# to exclude the image whose intersecting area only contains 0.
                             ssim[b,a]=-3
-                    except rasterio.errors.WindowError as error:
-                        logger.debug("SSIM scoring skipped for patch %s, candidate %s: %s", j, k, error)
-                        ssim[b,a]=-1
-                    except Exception as error:
-                        logger.warning("SSIM scoring failed for patch %s, candidate %s: %s",
-                                       j, k, error, exc_info=True)
-                        ssim[b,a]=-1
+                except rasterio.errors.WindowError as error:
+                    logger.debug("SSIM scoring skipped for patch %s, candidate %s: %s", j, k, error)
+                    ssim[b,a]=-1
+                except Exception as error:
+                    logger.warning("SSIM scoring failed for patch %s, candidate %s: %s",
+                                   j, k, error, exc_info=True)
+                    ssim[b,a]=-1
 
-                    finally:
-                        if any(k == order[order.find(k[:2]):order.find(k[:2]) + len(k)]
-                               for order in excluded_scenes):
-                            ssim[b,a]=-2
+                finally:
+                    if any(k == order[order.find(k[:2]):order.find(k[:2]) + len(k)]
+                           for order in excluded_scenes):
+                        ssim[b,a]=-2
     return ssim
 
 def main():
@@ -217,6 +305,7 @@ def main():
     mosaic_pan=rasterio.open(mosaic_pan_path)
     pan_origin=mosaic_pan.transform[2],mosaic_pan.transform[5]
     mosaic_pan.close()
+    fill_log = []
 
     for i in range(len(ReadOrder)-1):
 
@@ -248,7 +337,7 @@ def main():
              [x , y, w, h] = bbox
              cv2.rectangle(dilation, (x-10, y-10), (x + w + 10, y + h + 10), (255,0, 0), 3)
 
-        out = img*125 + dilation # can show picture by combining dilation and object detecton retangle
+        out = img*125 + dilation # can show picture by combining dilation and object detection rectangle
 
         if i==0:
             cdc=min(cd1[i][0],cd1[i+1][0])
@@ -257,7 +346,7 @@ def main():
             cdc=cd1[i+1][0]
             cdr=cd1[i+1][1]
 
-        print('cloud spiliting...',i+1,'/',len(allWindow))
+        print('cloud splitting...',i+1,'/',len(allWindow))
         c=0
         for bbox in bounding_boxes:
             c+=1
@@ -267,7 +356,7 @@ def main():
 
 
             cv2.rectangle(dilation, (x-expdx, y-expdy), (x + w + expdw, y + h + expdh), (255,0, 0), 3)
-            cld_gt=A.translation( cdc+(x-expdx)*res , cdr-(y-expdy)*res ) * A.scale(res, -res)
+            cld_gt=A.translation( cdc+(x-expdx)*res , cdr-(y-expdy)*res ) @ A.scale(res, -res)
             write_window = Window( cld_gt[2] , cld_gt[5]   ,  patch_w, patch_h )
 
             clas=[np.sum(labels[y-expdy:y+h+expdh,x-expdx:x+w+expdw]==a) for a in range(num_objects)]
@@ -287,7 +376,7 @@ def main():
             total+=1
             with rasterio.open(
                         join(cloud_work_path, str(c)+'_cld.img'),
-                        'w+',
+                        'w+', driver='HFA',
                         height=patch_h,
                         width=patch_w,
                         count=1,
@@ -298,20 +387,10 @@ def main():
                         dst.write(labelscy2.astype(rasterio.uint8), 1)
 
         if i ==0:
-            files = listdir(candidate_img_path)
-            gt_two=[]
-            file=[]
-            gt_five=[]
-            for f in files:
-              fullpath1 = join(candidate_img_path, f)
-              if isfile(fullpath1) and  f.endswith(".img"):
-                with rasterio.open(candidate_img_path+os.sep+f) as image:
-                    file.append(f)
-                    gt_two.append(image.transform[2] )
-                    gt_five.append(image.transform[5] )
+            file = readable_candidates(candidate_img_path)
 
 
-        files = listdir(cloud_work_path)
+        files = sorted(listdir(cloud_work_path))
         cldfile=[]
         for f in files:
           fullpath = join(cloud_work_path, f)
@@ -327,7 +406,7 @@ def main():
                                 mosaic_xs, land_sea_mask, res, imgBits, excluded_scenes)
 
         mosaic_xs.close()
-        # to use possion or feather to mend cloud hole from the full extent Taiwan image.
+        # to use Poisson or feather to mend cloud hole from the full extent Taiwan image.
         a=0
         print('cloud removal...',i+1,'/',len(allWindow))
         for j in cldfile:
@@ -341,16 +420,28 @@ def main():
                 PancldWin=Window((cld_gt[2]-pan_origin[0])/pan_res ,(pan_origin[1]-cld_gt[5])/pan_res , width=cld_ds.width*(res/pan_res) ,height=cld_ds.height*(res/pan_res)  )
 
                 TaicldWin=Window((cld_gt[2]-cloudmask_transform[2])/res,(cloudmask_transform[5]-cld_gt[5])/res, width=cld_ds.width ,height=cld_ds.height  )  #big cld mask
+                patch_pixels=int(np.count_nonzero(cld_ds.read(1)==1))
+                patch_bounds=dict(zip(('x_min', 'y_min', 'x_max', 'y_max'),
+                                      (round(float(v), 3) for v in cld_ds.bounds)))
 
 
                 ssimIndex=np.argsort(ssim[:,a])
                 a+=1
                 ss=0
+                if np.count_nonzero(ssim[:,a-1]>=ssim_threshold)==0:
+                    fill_log.append({'window': i, 'patch': j, 'candidate': '',
+                                     'ssim': round(float(ssim[ssimIndex[-1],a-1]),4) if len(file) else '',
+                                     'clear_fraction': '', 'filled': 'no', 'pixels': patch_pixels,
+                                     'note': 'no candidate reaches ssim_threshold', **patch_bounds})
                 for s in list(range(1,np.count_nonzero(ssim[:,a-1]>=ssim_threshold)+1)):
                     if ss==0:
                         if ssim[ssimIndex[-s],a-1]>= ssim_threshold:#set threshold to filter not good enough img.
 
                             fName=file[ssimIndex[-s]]
+                            log_row={'window': i, 'patch': j, 'candidate': fName,
+                                     'ssim': round(float(ssim[ssimIndex[-s],a-1]),4),
+                                     'clear_fraction': '', 'filled': 'no', 'pixels': patch_pixels, 'note': '',
+                                     **patch_bounds}
 
                             with rasterio.open(candidate_img_path+os.sep+fName) as imagePool:
 
@@ -375,7 +466,7 @@ def main():
                                     # If 1 exists in border; then skip the cld file.
                                     if np.any(border_elems_generic(cld,1)==1)==False:# to prevent replicated cld mask from reprocessing several times.
 
-                                        cldbList=glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+cloud_mask_folder+os.sep+'*'+fName[:-4]+'*.tif')
+                                        cldbList=sorted(glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+cloud_mask_folder+os.sep+'*'+fName[:-4]+'*.tif'))
                                         if not cldbList:
                                             raise FileNotFoundError(f"No candidate cloud mask for {fName} in {cloud_mask_folder}")
                                         with rasterio.open(cldbList[0]) as cldb_ds:
@@ -384,11 +475,12 @@ def main():
                                         patch_codes = cldb[cld==1]
                                         clear_fraction = (np.count_nonzero(patch_codes < 10) / patch_codes.size
                                                           if patch_codes.size else 0.0)
+                                        log_row['clear_fraction']=round(float(clear_fraction),4)
 
                                         imgrgb=imagePool.read(window=write_window)
 
                                         thresh=1-cloud_tolerance
-                                        if np.any(imgrgb[0,:,:][cld==1]==0)==False and clear_fraction>thresh : #(cldb[cld==1]<10).all()==True   #cldb.all()<10
+                                        if patch_codes.size and np.any(imgrgb[0,:,:][cld==1]==0)==False and clear_fraction>=thresh : #(cldb[cld==1]<10).all()==True   #cldb.all()<10
                                             mosaic_xs= rasterio.open(mosaic_xs_path)
                                             code=0
                                             imgrgb=imagePool.read(window=write_window)/imgBits
@@ -449,6 +541,7 @@ def main():
                                                 mixed_clone=np.moveaxis(mixed_clone, [0, 1, 2], [1, 2, 0]).astype('uint16')
                                                 out[h:h+3,:,:]=mixed_clone
 
+                                            raise_clipped_zeros(out, imagePool.read(window=write_window), (cld==255) & (temp==0) & (tw6mMask==1))
                                             outcome =out *imgBits
                                             out2=out *imgBits
                                             for p in [0,1,2,3]:
@@ -457,9 +550,10 @@ def main():
                                             if np.any(temp==1)==True:
                                                 cldzeroNum+=1
                                                 print('loop:',i,'; cld_temp:',j)
-                                            if np.any(temp==1)==True and np.any(out2[0,:,:][tw6mMask==1]==0)==True:
+                                            zero_bands=[p+1 for p in range(out2.shape[0]) if np.any(out2[p][(cld==255) & (tw6mMask==1)]==0)]
+                                            if zero_bands:
                                                 zeroNum+=1
-                                                print('loop:',i,'; hole_Name:',j,'code:',code)
+                                                print('loop:',i,'; hole_Name:',j,'code:',code,'; zero pixels in bands:',zero_bands)
 
                                             if code==0:
                                                 cldblendPix=25
@@ -500,55 +594,62 @@ def main():
 
                                             if code==0:
 
-                                                stage2+=1
-
-                                                Count+=1
-                                                outcome=outcome.astype(imgtype)
-
-                                                with rasterio.open(mosaic_xs_path, 'r+') as dst:
-                                                    dst.write(outcome,  window=ints_window)
+                                                outcome=keep_outside_nodata(outcome.astype(imgtype), mosaic_rgb)
+                                                win_transform = mosaic_xs.window_transform(ints_window)
                                                 mosaic_xs.close()
+
+                                                # Prepare the Pan blend before changing any output. A missing
+                                                # scene must not leave a cleared cloud mask and an XS-only fill.
+                                                #resize cldb mask to pan's res
+                                                mask_blurred_pan_chan=cv2.resize( mask_blurred_4chan[1,:,:],(int(mask_blurred_4chan[1,:,:].shape[1]*(res/pan_res)),int(mask_blurred_4chan[1,:,:].shape[0]*(res/pan_res))) ,interpolation=cv2.INTER_NEAREST)
+
+                                                #read big pan which is cldb mask's counterpart
+                                                with rasterio.open(mosaic_pan_path) as mosaic_pan:
+                                                    pan_window=from_bounds(win_transform[2], win_transform[5]-ints_window.height*res, win_transform[2]+ints_window.width*res, win_transform[5], mosaic_pan.transform)
+                                                    bigpan = mosaic_pan.read(1, window=pan_window)
+
+                                                #read pan_imagePool which is cldb mask's counterpart
+                                                PAN_fName=pan_counterpart(fName)
+                                                with rasterio.open(pan_scene_path(Pan_Addr, PAN_fName)) as pan_imagePool:
+                                                    smallpan=pan_imagePool.read(1,window= from_bounds(win_transform[2], win_transform[5]-ints_window.height*res, win_transform[2]+ints_window.width*res, win_transform[5], pan_imagePool.transform))
+                                                if smallpan.shape != mask_blurred_pan_chan.shape or bigpan.shape != mask_blurred_pan_chan.shape:
+                                                    raise ValueError('Pan inputs do not cover the complete cloud patch')
+                                                pan_outcome=(smallpan.astype(imgtype) * mask_blurred_pan_chan + bigpan.astype(imgtype) *( 1-mask_blurred_pan_chan) ).astype(imgtype)
+                                                keep_outside_nodata(pan_outcome, bigpan)
 
                                                 with rasterio.open(cloudmask_path) as cloudmask:
                                                     taicld=cloudmask.read(1,window=ints_window_TaicldWin)
                                                 taicld[np.where((cld==255) & (temp!=1) & (tw6mMask==1))]=0
                                                 taicld[np.where( (temp==1) & (tw6mMask==1) ) ]=(i+1)*10
+
+                                                with rasterio.open(mosaic_xs_path, 'r+') as dst:
+                                                    dst.write(outcome, window=ints_window)
                                                 with rasterio.open(cloudmask_path, 'r+') as dst:
-                                                    dst.write(taicld.astype(imgtype),1,  window=ints_window_TaicldWin)
-
-                                                #resize cldb mask to pan's res
-                                                mask_blurred_pan_chan=cv2.resize( mask_blurred_4chan[1,:,:],(int(mask_blurred_4chan[1,:,:].shape[1]*(res/pan_res)),int(mask_blurred_4chan[1,:,:].shape[0]*(res/pan_res))) ,interpolation=cv2.INTER_NEAREST)
-
-
-                                                #read big pan which is cldb mask's counterpart
-                                                with rasterio.open( mosaic_xs_path) as src:
-
-                                                    win_transform = src.window_transform(ints_window)
-                                                    panBounds=from_bounds(win_transform[2], win_transform[5]-ints_window.height*res, win_transform[2]+ints_window.width*res, win_transform[5], src.transform)
-                                                mosaic_pan= rasterio.open( mosaic_pan_path,'r+')
-                                                bigpan = mosaic_pan.read(1 ,window=from_bounds(win_transform[2], win_transform[5]-ints_window.height*res, win_transform[2]+ints_window.width*res, win_transform[5], mosaic_pan.transform))
-                                                mosaic_pan.close()
-
-
-                                                #read pan_imagePool which is cldb mask's counterpart
-                                                PAN_fName=fName[0]+str(int(fName[fName.find('0'):fName.find('0')+7])+1).zfill(7)
-                                                pan_imagePool = rasterio.open(pan_scene_path(Pan_Addr, PAN_fName))
-
-                                                smallpan=pan_imagePool.read(1,window= from_bounds(win_transform[2], win_transform[5]-ints_window.height*res, win_transform[2]+ints_window.width*res, win_transform[5], pan_imagePool.transform))
-                                                pan_imagePool.close()
-                                                outcome=(smallpan.astype(imgtype) * mask_blurred_pan_chan + bigpan.astype(imgtype) *( 1-mask_blurred_pan_chan) ).astype(imgtype)
-                                                with rasterio.open( mosaic_pan_path,'r+') as dst:
-                                                    dst.write( outcome, 1, window= from_bounds(win_transform[2], win_transform[5]-ints_window.height*res, win_transform[2]+ints_window.width*res, win_transform[5], dst.transform ) )
-                                                del outcome,smallpan,bigpan
+                                                    dst.write(taicld.astype(imgtype), 1, window=ints_window_TaicldWin)
+                                                with rasterio.open(mosaic_pan_path, 'r+') as dst:
+                                                    dst.write(pan_outcome, 1, window=pan_window)
+                                                del outcome,smallpan,bigpan,pan_outcome
+                                                stage2+=1
+                                                Count+=1
                                                 ss=1
+                                                log_row['filled']='yes'
+                                        elif np.any(imgrgb[0,:,:][cld==1]==0):
+                                            log_row['note']='candidate has no data in the patch'
+                                        else:
+                                            log_row['note']='candidate too cloudy (cloud_tolerance)'
+                                    else:
+                                        log_row['note']='cloud reaches the edge of the candidate overlap (skipped)'
 
 
                                 except rasterio.errors.WindowError as error:
                                     logger.debug("Cloud filling skipped for patch %s, candidate %s: %s",
                                                  j, fName, error)
+                                    log_row['note']='candidate does not overlap the patch'
                                 except Exception as error:
                                     logger.warning("Cloud filling failed for patch %s, candidate %s: %s",
                                                    j, fName, error, exc_info=True)
+                                    log_row['note']=f'error: {type(error).__name__}: {error}'
+                            fill_log.append(log_row)
 
         print('stage2:',stage2)
         print('cldzeroNum:',cldzeroNum)
@@ -561,9 +662,11 @@ def main():
                 shutil.rmtree(filepath)
             except OSError:
                 os.remove(filepath)
+        write_fill_log(fill_log)
 
 
     land_sea_mask.close()
+    write_fill_log(fill_log)
     print('All done!')
     print(Count,'/',total,' reconstructions of cloud-contaminated area')
     end = timer()

@@ -18,6 +18,7 @@ from rasterio.windows import Window
 import pathlib
 import os
 import subprocess
+import sys
 import gc
 import json
 from rasterio.enums import Resampling
@@ -57,9 +58,19 @@ def image_dtype(true_bits):
         if true_bits <= storage_bits:
             return 'uint' + str(storage_bits)
 
+STEP2_FILES = ('ProcessOrder.txt', 'transform.npy', 'allWindow.npy', 'ImgInd.npy', 'Union_gt.npy')
+
+def check_step2_files(folder='.'):
+    """Exit with one line naming any Step 2 output missing from *folder*."""
+    missing = [f for f in STEP2_FILES if not os.path.isfile(os.path.join(folder, f))]
+    if missing:
+        sys.exit('Step 3: missing ' + ', '.join(missing) + ' in ' + os.path.abspath(folder)
+                 + '; these come from the Step 2 working folder (see README, Step 3).')
+
 def main():
     """Run this pipeline step using the parameters in the working folder."""
     start = timer()
+    check_step2_files()
     with open('para_pan.txt', 'r') as f:
         datastore = json.load(f)
 
@@ -90,7 +101,7 @@ def main():
         if i!=0:
             print('Image Process Progress:',i+2,'/',len(ReadOrder))
             img1_ori = ReadOrder[i+1][ReadOrder[i+1].find(StartLetter):ReadOrder[i+1].find(StartLetter)+8]
-            image1_ds = StartLetter+str(int(ReadOrder[i+1][ReadOrder[i+1].find('0'):ReadOrder[i+1].find(StartLetter)+8])+1).zfill(7)+('.img')#
+            image1_ds = StartLetter+str(int(ReadOrder[i+1][ReadOrder[i+1].find(StartLetter)+1:ReadOrder[i+1].find(StartLetter)+8])+1).zfill(7)+('.img')#
             image2_ds = 'mosaic_pan.tif'#
 
             raw1Path = pathlib.Path(pan_scene_path('raw_pan', image1_ds[:-4].upper())).absolute()
@@ -133,8 +144,8 @@ def main():
             print('Image Process Progress: 1,2','/',len(ReadOrder))
             img1_ori=ReadOrder[i][ReadOrder[i].find(StartLetter):ReadOrder[i].find(StartLetter)+8]
             img2_ori=ReadOrder[i+1][ReadOrder[i+1].find(StartLetter):ReadOrder[i+1].find(StartLetter)+8]
-            image1_ds= StartLetter+str(int(ReadOrder[i][ReadOrder[i].find('0'):ReadOrder[i].find(StartLetter)+8])+1).zfill(7)+('.img')#spot
-            image2_ds =StartLetter+str(int(ReadOrder[i+1][ReadOrder[i+1].find('0'):ReadOrder[i+1].find(StartLetter)+8])+1).zfill(7)+('.img')#spot
+            image1_ds= StartLetter+str(int(ReadOrder[i][ReadOrder[i].find(StartLetter)+1:ReadOrder[i].find(StartLetter)+8])+1).zfill(7)+('.img')#spot
+            image2_ds =StartLetter+str(int(ReadOrder[i+1][ReadOrder[i+1].find(StartLetter)+1:ReadOrder[i+1].find(StartLetter)+8])+1).zfill(7)+('.img')#spot
 
             raw1Path = pathlib.Path(pan_scene_path('raw_pan', image1_ds[:-4].upper())).absolute()
             raw2Path = pathlib.Path(pan_scene_path('raw_pan', image2_ds[:-4].upper())).absolute()
@@ -162,15 +173,16 @@ def main():
             img2 = rasterio.open(new_rawPath+os.sep+image2_ds+'.tif')
             seamline_polygon = rasterio.open(slPath)
 
-            mosaic_pan_gt = A.translation(float(min( gt_two)), float(max( gt_five))) *  A.scale(res, -res)
+            mosaic_pan_gt = A.translation(float(min( gt_two)), float(max( gt_five))) @  A.scale(res, -res)
 
             mosaic_out= rasterio.open(
                 'mosaic_pan.tif',
-                'w+',
+                'w+', driver='GTiff',
                 height= int( ( float(max( gt_five))-  canvas_y_min   )/res ),
                 width=  int( (   canvas_x_max-  float(min( gt_two)   ))/res ),
                 count=1,
                 dtype=img2.meta['dtype'],
+                nodata=0, # outside every scene
                 crs= canvas_crs,
                 transform=mosaic_pan_gt)
             kwargs = mosaic_out.meta.copy()

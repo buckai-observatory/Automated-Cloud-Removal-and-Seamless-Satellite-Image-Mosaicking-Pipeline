@@ -18,6 +18,28 @@ def test_add_at_pos_clips_off_edges(step2):
     assert out[2:4, 0:2].all()
 
 
+@pytest.mark.parametrize("position", [
+    (5, 0), (6, 0), (0, 5), (0, 6), (6, 6),
+    (-3, 0), (-4, 0), (0, -3), (0, -4), (-4, -4),
+])
+@pytest.mark.parametrize("in_place", [True, False])
+def test_add_at_pos_without_overlap(step2, position, in_place):
+    """An entirely off-canvas source leaves the destination unchanged."""
+    original = np.arange(25).reshape(5, 5)
+    canvas = original.copy()
+    source = np.ones((3, 3), dtype=canvas.dtype)
+
+    result = step2.add_at_pos(canvas, source, position, inPlace=in_place)
+
+    np.testing.assert_array_equal(canvas, original)
+    np.testing.assert_array_equal(source, 1)
+    if in_place:
+        assert result is None
+    else:
+        assert not np.shares_memory(result, canvas)
+        np.testing.assert_array_equal(result, original)
+
+
 def test_spiral_starts_at_origin_and_is_unique(step2):
     pts = step2.spiral(5, 5)
     assert pts[0] == [0, 0]
@@ -148,3 +170,68 @@ def test_polygonize_valid_area_outlines_footprint(step2, tmp_path):
     assert len(shp) == 1
     assert shp.area.iloc[0] == 30 * 40 * 10 * 10
     assert shp.total_bounds.tolist() == [1050, 1600, 1450, 1900]
+
+
+def test_blend_region_must_exist(step2):
+    # A seamline that does not split the overlap leaves the flood fill empty.
+    # Blending with that empty mask would silently keep only one image, so
+    # Step 2 stops with a message naming both images (follow-up to #91).
+    with pytest.raises(ValueError, match="a0000003.img and mosaic_xs.tif"):
+        step2.require_blend_region(np.zeros((5, 5), np.uint8), "a0000003.img", "mosaic_xs.tif")
+    step2.require_blend_region(np.eye(5, dtype=np.uint8), "a0000001.img", "a0000003.img")
+
+
+def test_both_blend_mask_builders_check_for_a_blend_region(step2):
+    import inspect
+    source = inspect.getsource(step2.main)
+    assert source.count("require_blend_region(im_floodfill, image1_ds, image2_ds)") == 2
+
+
+def _boundary_tool(directory, with_bin):
+    tool = directory / "NSPO_GRID_vectorization"
+    tool.mkdir()
+    (tool / "GetBoundaryMask.exe").write_bytes(b"")
+    (tool / "BndPolygonize_v.bat").write_text("")
+    if with_bin:
+        (tool / "bin").mkdir()
+        (tool / "bin" / "gdalinfo.exe").write_bytes(b"")
+    return tool
+
+
+def test_shipped_boundary_tool_alone_falls_back_to_python(step2, tmp_path, monkeypatch):
+    # The repository ships only GetBoundaryMask.exe and the .bat. On Windows
+    # without the batch file's bin\ toolkit, Step 2 must use its Python
+    # polygonizer rather than run a .bat that cannot work.
+    import geopandas as gpd
+    import rasterio
+    from rasterio.transform import from_origin
+
+    data = np.zeros((1, 20, 30), np.uint16)
+    data[:, 5:15, 5:25] = 500
+    tif = tmp_path / "scene.tif"
+    with rasterio.open(tif, "w", driver="GTiff", width=30, height=20, count=1, dtype="uint16",
+                       crs="EPSG:3826", transform=from_origin(1000, 2000, 10, 10)) as dst:
+        dst.write(data)
+    _boundary_tool(tmp_path, with_bin=False)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(step2, "MATLAB_RUNTIMES", [str(runtime)])
+    monkeypatch.setattr(step2, "on_windows", lambda: True)
+    monkeypatch.setattr(step2, "run_tool", lambda args: pytest.fail(f"ran {args}"))
+    step2.polygonize_valid_area(str(tif))
+    assert gpd.read_file(tmp_path / "scene.temp.shp").area.iloc[0] == 10 * 20 * 10 * 10
+
+
+def test_complete_boundary_tool_is_used_only_on_windows_with_matlab(step2, tmp_path, monkeypatch):
+    tool = _boundary_tool(tmp_path, with_bin=True)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.setattr(step2, "MATLAB_RUNTIMES", [str(runtime)])
+    monkeypatch.setattr(step2, "on_windows", lambda: True)
+    assert step2.original_boundary_tool_available(tool)
+    monkeypatch.setattr(step2, "MATLAB_RUNTIMES", [str(tmp_path / "no-matlab")])
+    assert not step2.original_boundary_tool_available(tool)
+    monkeypatch.setattr(step2, "MATLAB_RUNTIMES", [str(runtime)])
+    monkeypatch.setattr(step2, "on_windows", lambda: False)
+    assert not step2.original_boundary_tool_available(tool)

@@ -18,7 +18,7 @@ import scipy.ndimage
 from rasterio import Affine as A
 import geopandas as gpd
 from os import listdir
-from os.path import isfile, join
+from os.path import isfile, join, splitext
 from operator import itemgetter
 import copy
 from timeit import default_timer as timer
@@ -50,18 +50,37 @@ def assign_crs_copy(src_path, dst_path, crs):
     """Copy a scene to GeoTIFF with *crs* assigned (not reprojected), via gdal_translate."""
     run_tool(['gdal_translate', '-a_srs', crs, '-of', 'GTiff', src_path, dst_path])
 
+def on_windows():
+    return os.name == 'nt'
+
+# MATLAB Runtime R2018a (v9.4) folders that BndPolygonize_v.bat adds to PATH.
+MATLAB_RUNTIMES = [r'C:\Program Files\MATLAB\MATLAB Runtime\v94\runtime\win64',
+                   r'C:\Program Files\MATLAB\R2018a\runtime\win64']
+
+def original_boundary_tool_available(tool_dir):
+    """True if the original Windows boundary tool in *tool_dir* can run.
+
+    BndPolygonize_v.bat runs GetBoundaryMask.exe, which needs MATLAB Runtime
+    R2018a (v9.4), and the GDAL tools and Python from a bin\\ folder next to
+    it. The repository ships only the .exe and the .bat, so without the rest
+    Step 2 uses its Python polygonizer instead.
+    """
+    return (on_windows()
+            and (tool_dir / 'GetBoundaryMask.exe').is_file()
+            and (tool_dir / 'bin' / 'gdalinfo.exe').is_file()
+            and any(os.path.isdir(p) for p in MATLAB_RUNTIMES))
+
 def polygonize_valid_area(tif_path):
     """Write <name>.temp.shp outlining the valid (non-zero) footprint of a scene.
 
-    On Windows with the bundled GetBoundaryMask.exe this calls
-    BndPolygonize_v.bat as before; elsewhere, or when the path contains a
-    space (which the batch file cannot handle), it uses an equivalent
-    rasterio/geopandas implementation.
+    On Windows, when the original boundary tool is complete (see
+    original_boundary_tool_available), this calls BndPolygonize_v.bat as
+    before; otherwise, or when the path contains a space (which the batch file
+    cannot handle), it uses an equivalent rasterio/geopandas implementation.
     """
     tool_dir = pathlib.Path('NSPO_GRID_vectorization').absolute()
     bat = tool_dir / 'BndPolygonize_v.bat'
-    if (os.name == 'nt' and (tool_dir / 'GetBoundaryMask.exe').is_file()
-            and ' ' not in str(bat) + str(tif_path)):
+    if original_boundary_tool_available(tool_dir) and ' ' not in str(bat) + str(tif_path):
         run_tool(['cmd', '/c', bat, tif_path])
         return
     with rasterio.open(tif_path) as src:
@@ -89,8 +108,8 @@ def add_at_pos(matrix1, matrix2, xypos, inPlace=True):
    
     x2min = max(0, -x)
     y2min = max(0, -y)
-    x2max = min(-x + w1, w2)
-    y2max = min(-y + h1, h2)
+    x2max = max(min(-x + w1, w2), 0)
+    y2max = max(min(-y + h1, h2), 0)
     if inPlace:      
         matrix1[y1min:y1max, x1min:x1max] += matrix2[y2min:y2max, x2min:x2max]
     else:
@@ -194,7 +213,7 @@ def find_raster_intersect(raster1,raster2,res,scale_factor):
     gc.collect()
     col1=round(col1*scale_factor)
     row1=round(row1*scale_factor)
-    gt = A.translation(max(r1[0], r2[0]), min(r1[1], r2[1])) *  A.scale(res, -res) * image1_ds.transform.scale(
+    gt = A.translation(max(r1[0], r2[0]), min(r1[1], r2[1])) @  A.scale(res, -res) @ image1_ds.transform.scale(
         (image1_ds.width / image1_ds.width),#image1_d.shape[-1]),
         (image1_ds.height / image1_ds.height)# image1_d.shape[-2])
     )   
@@ -257,7 +276,7 @@ def find_raster_intersect(raster1,raster2,res,scale_factor):
         geom2 =shapefile2.geometry[0]
         
         
-    res_union =gpd.overlay(shapefile1, shapefile2, how='union')
+    res_union =gpd.overlay(shapefile1, shapefile2, how='union', keep_geom_type=True)
     res_union['new_column'] = 0
     res_union_new = res_union.dissolve(by='new_column')
      
@@ -273,7 +292,7 @@ def find_raster_intersect(raster1,raster2,res,scale_factor):
  
     if len(intersection_points)>2:        
               
-        res_diff=gpd.overlay(shapefile2, shapefile1,  how='difference')
+        res_diff=gpd.overlay(shapefile2, shapefile1,  how='difference', keep_geom_type=True)
        
         res_diff_sep = res_diff['geometry'].values[0]
 
@@ -305,22 +324,22 @@ def find_raster_intersect(raster1,raster2,res,scale_factor):
             deval = res_diff.columns.str.contains('DN_')
             if any(deval):
                 res_diff.loc[:,deval ]
-                res_diff.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+                res_diff = res_diff.drop(res_union_new.loc[:,deval ],axis=1)
             
-            res_union2 =gpd.overlay(res_diff, fin, how='difference')
+            res_union2 =gpd.overlay(res_diff, fin, how='difference', keep_geom_type=True)
            
-            res_union_new=gpd.overlay(res_union_new, res_union2, how='difference') 
+            res_union_new=gpd.overlay(res_union_new, res_union2, how='difference', keep_geom_type=True)
             deval = res_union_new.columns.str.contains('DN_')
             if any(deval):
                 res_union_new.loc[:,deval ]
-                res_union_new.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+                res_union_new = res_union_new.drop(res_union_new.loc[:,deval ],axis=1)
             
             
     
     del shapefile1,shapefile2,geom1,geom2,points,res_union
     union_it = [min(r1[0], r2[0]), max(r1[1], r2[1]), max(r1[2], r2[2]), min(r1[3], r2[3])]#boundbox for union_m
     union_m=np.zeros(( int((max(r1[1], r2[1])-min(r1[3], r2[3]))/res)  ,  int((max(r1[2], r2[2])-min(r1[0], r2[0]))/res)   ))
-    union_gt = A.translation(min(r1[0], r2[0]), max(r1[1], r2[1])) *  A.scale(res, -res) 
+    union_gt = A.translation(min(r1[0], r2[0]), max(r1[1], r2[1])) @  A.scale(res, -res)
    
     xypos1=( int( (gt1[2]-union_it[0]) /(res ))  , int( (union_it[1]-gt1[5])/ (res )    )  )
     xypos2=( int( (gt2[2]-union_it[0]) /(res ))  , int( (union_it[1]-gt2[5])/(res )     )  )
@@ -338,6 +357,27 @@ def find_raster_intersect(raster1,raster2,res,scale_factor):
     res_union_new.to_file('res_union_new.shp') 
     return array1, array2, col1, row1, intersection,gt,intersection_points,union_gt,union_m,union_conn,res_union_new#,image1_dsf,image2_dsf
    
+def require_blend_region(im_floodfill, image1_ds, image2_ds):
+    """Stop when the seamline does not split the overlap into two sides.
+
+    The flood fill from the canvas corner then reaches every pixel and leaves
+    no blend region. Blending with that empty mask would silently keep only
+    one of the two images, so stop with a clear message instead.
+    """
+    if not np.any(im_floodfill):
+        raise ValueError(
+            f"Step 2: the seamline between {image1_ds} and {image2_ds} does not "
+            "split their overlap, so no blend mask can be built. The overlap may "
+            "be too small, or the seamline may run along its edge.")
+
+
+def blend_mask_coverage(image, mask):
+    """Return the valid-pixel fraction of a mask, or zero for an empty mask."""
+    count = np.count_nonzero(mask)
+    if count == 0:
+        return 0.0
+    return round(np.count_nonzero(mask & (image > 0)) / count, 9)
+
 def blend_preprocess_for_order(image1_ds,mask_blurred_4chan,res,union_gt):
     """Place a single band into the union canvas and compute blend-order statistics."""
     image1_ds = rasterio.open(image1_ds)
@@ -350,8 +390,8 @@ def blend_preprocess_for_order(image1_ds,mask_blurred_4chan,res,union_gt):
     xypos1=( int((gt1[2]-union_gt[2])/res) , int((union_gt[5]-gt1[5])/res)  )  
     add_at_pos(b1, b2, xypos1, inPlace=True)
     
-    im1_0num=round(np.count_nonzero( (mask_blurred_4chan==0) & (b1>0)    ) / np.count_nonzero(mask_blurred_4chan==0),9)
-    im1_1num=round(np.count_nonzero( (mask_blurred_4chan==1) & (b1>0)    ) / np.count_nonzero(mask_blurred_4chan==1),9)
+    im1_0num=blend_mask_coverage(b1, mask_blurred_4chan==0)
+    im1_1num=blend_mask_coverage(b1, mask_blurred_4chan==1)
     return b1, im1_0num,im1_1num
 
 def mask_blend_preprocess_for_order(image1_ds,mask_blurred_4chan,res,union_gt):
@@ -418,10 +458,10 @@ def blend_preprocess_order_for_mosaic(image1_ds,image2_ds,mask_blurred_4chan,wri
            
             add_at_pos(b1d, b2d, xypos1, inPlace=True)            
           
-    im1_0num=round(np.count_nonzero( (mask_blurred_4chan==0) & (b1>0)    ) / sum(sum(mask_blurred_4chan==0)),9)
-    im1_1num=round(np.count_nonzero( (mask_blurred_4chan==1) & (b1>0)    ) / sum(sum(mask_blurred_4chan==1)),9)
-    im2_0num=round(np.count_nonzero( (mask_blurred_4chan==0) & (b1d>0)    ) / sum(sum(mask_blurred_4chan==0)),9)
-    im2_1num=round(np.count_nonzero( (mask_blurred_4chan==1) & (b1d>0)    ) / sum(sum(mask_blurred_4chan==1)),9)
+    im1_0num=blend_mask_coverage(b1, mask_blurred_4chan==0)
+    im1_1num=blend_mask_coverage(b1, mask_blurred_4chan==1)
+    im2_0num=blend_mask_coverage(b1d, mask_blurred_4chan==0)
+    im2_1num=blend_mask_coverage(b1d, mask_blurred_4chan==1)
              
     return b1,b1d,im1_0num,im1_1num,im2_0num,im2_1num
 
@@ -766,7 +806,55 @@ def border_connection(seamlineff,gt , union_gt,res,scale_factor,fc,fr ):
     
     return seamlineff3
 
-def buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect):
+# Cost of one graph edge between masked or no-data pixels in the fallback
+# search of buildGraph. One such edge costs as much as 500 of the most
+# expensive valid edges (2e10, flat areas under a6c), so the fallback seamline
+# crosses as few masked pixels as it can and otherwise follows image edges.
+# It stays small enough that float64 sums still resolve valid edge weights.
+MASKED_EDGE_COST = 1e13
+
+
+class SeamlineNotFoundError(RuntimeError):
+    """No seamline could be found between the two endpoints of an overlap."""
+
+
+def masked_seamline_path(G, height, width, source, target, error):
+    """Cheapest *source*-*target* path once masked pixels may be crossed.
+
+    Adds every right and down neighbour edge of the height x width pixel grid
+    that is not yet in *G* (edges between masked or no-data pixels) with
+    weight :data:`MASKED_EDGE_COST`, then repeats the search. *G* is changed
+    in place. *error* is the exception from the first search, used in the
+    messages.
+    """
+    n_nodes = height * width
+    for node in (source, target):
+        if not 1 <= node <= n_nodes:
+            raise SeamlineNotFoundError(
+                f"Seamline endpoint {node} lies outside the {height} x {width} overlap grid "
+                f"({error}). Check the overlap of the two scenes.") from error
+    print(f"WARNING: no seamline through valid pixels ({error}). "
+          "Retrying with masked or no-data pixels allowed at a high cost; "
+          "check the seamline in the *_seamline.img output.")
+    added = 0
+    for x in range(1, n_nodes + 1):
+        if x % width != 0 and not G.has_edge(x, x + 1):
+            G.add_edge(x, x + 1, weight=MASKED_EDGE_COST)
+            added += 1
+        if x + width <= n_nodes and not G.has_edge(x, x + width):
+            G.add_edge(x, x + width, weight=MASKED_EDGE_COST)
+            added += 1
+    try:
+        path = nx.astar_path(G, source, target, heuristic=None, weight='weight')
+    except (nx.NetworkXNoPath, nx.NodeNotFound) as second_error:
+        raise SeamlineNotFoundError(
+            f"No seamline between nodes {source} and {target}, even with masked pixels "
+            f"allowed ({second_error}).") from error
+    print(f"WARNING: fallback seamline found; {added} masked edges were added to the graph.")
+    return path
+
+
+def buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect,masked_fallback=False):
     """Find the seamline as the cheapest path through a sparse pixel graph.
 
     *data_final* and *data_final2* are the two (downsampled, 8-bit grayscale)
@@ -789,6 +877,16 @@ def buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
     ``networkx.astar_path`` without a heuristic, which is Dijkstra's
     algorithm. Returns a (height, width) int array that is 1 on the
     seamline and 0 elsewhere.
+
+    If no path joins the two endpoints through valid pixels (for example
+    when snow, cloud or no-data splits the overlap), ``networkx.NetworkXNoPath``
+    or ``networkx.NodeNotFound`` is raised, as before. With
+    *masked_fallback* set, the search is instead repeated after linking the
+    remaining (masked or no-data) pixels with :data:`MASKED_EDGE_COST`
+    edges, so the seamline crosses as few masked pixels as possible and a
+    warning is printed. Results for inputs that already have a valid path do
+    not change. A :class:`SeamlineNotFoundError` is raised if even that fails
+    (an endpoint outside the grid).
     """
     G = nx.Graph()
     new_d=np.squeeze(np.asarray(data_final)).flatten()
@@ -811,37 +909,71 @@ def buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
              }    
     
     
-    for x in tqdm.tqdm(range(1,width*height+1)):# 
+    # Legacy uint8 costs intentionally wrap; keep the arithmetic unchanged.
+    # With a7c the wrapped sum of the two differences can be 0, giving an
+    # infinite weight as before; only that divide-by-zero warning is silenced.
+    divide = 'ignore' if path_method == 'a7c' else np.geterr()['divide']
+    with np.errstate(over='ignore', divide=divide):
+        for x in tqdm.tqdm(range(1,width*height+1)):#
     
-        conf1=new_d[x-1].tolist()
-        conf2=new_d2[x-1].tolist()
+            conf1=new_d[x-1].tolist()
+            conf2=new_d2[x-1].tolist()
         
-        if x%width!=0 and x<(height-1)*width and conf1 !=0 and conf2 !=0 :
-            right=x+1
-            G.add_edge(x, right,  weight = eval(algos_r[path_method])   )
-            down=x+width        
-            G.add_edge(x, down,  weight = eval(algos_d[path_method])   )
+            if x%width!=0 and x<(height-1)*width and conf1 !=0 and conf2 !=0 :
+                right=x+1
+                G.add_edge(x, right,  weight = eval(algos_r[path_method])   )
+                down=x+width
+                G.add_edge(x, down,  weight = eval(algos_d[path_method])   )
 
                        
-        elif x%width==0 and x!=width*height and conf1 !=0 and conf2 !=0 :
-            down=x+width         
+            elif x%width==0 and x!=width*height and conf1 !=0 and conf2 !=0 :
+                down=x+width
            
-            G.add_edge(x, down,  weight =eval(algos_d[path_method])   )
+                G.add_edge(x, down,  weight =eval(algos_d[path_method])   )
             
-        elif x>(height-1)*width and  x!=width*height and conf1 !=0 and conf2 !=0: 
-            right=x+1          
-            G.add_edge(x, right,  weight =  eval(algos_r[path_method])   )
+            elif x>(height-1)*width and  x!=width*height and conf1 !=0 and conf2 !=0:
+                right=x+1
+                G.add_edge(x, right,  weight =  eval(algos_r[path_method])   )
             
             
     source=trueID_intersect[0]
     target=trueID_intersect[1]
     
-    path = nx.astar_path(G, source, target, heuristic=None, weight='weight')
+    try:
+        path = nx.astar_path(G, source, target, heuristic=None, weight='weight')
+    except (nx.NetworkXNoPath, nx.NodeNotFound) as error:
+        if not masked_fallback:
+            raise
+        path = masked_seamline_path(G, height, width, source, target, error)
     seamline=np.zeros((width*height), dtype=int)
     for i in path:
         seamline[i-1]=1        
     seamlinef=np.resize(seamline,(height,width))
     return seamlinef
+
+
+def find_seamline(kernel,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc,path_method,trueID_intersect,
+                  image1_ds,image2_ds):
+    """Seamline between two scenes: :func:`clipImg` + :func:`buildGraph`, with retries.
+
+    The search runs first with the ``kernel`` from ``para.txt``. If that
+    fails, it is repeated with kernel 11 and the masked-pixel fallback of
+    :func:`buildGraph`. A :class:`SeamlineNotFoundError` naming both scenes
+    is raised if :func:`MakeTrueID` did not find exactly two seamline
+    endpoints (the footprints of the two scenes do not cross cleanly).
+    """
+    if len(trueID_intersect)!=2:
+        raise SeamlineNotFoundError(
+            f"Expected 2 seamline endpoints where the footprints of {image1_ds} and {image2_ds} "
+            f"cross, found {len(trueID_intersect)}. Check the overlap and the no-data borders "
+            "of these scenes (see docs/TROUBLESHOOTING.md, 'intersection goes awry').")
+    try:
+        data_final,data_final2,height, width=clipImg(kernel,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc)
+        return buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
+    except Exception:
+        data_final,data_final2,height, width=clipImg(11,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc)
+        return buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect,
+                          masked_fallback=True)
 
 
 def clipImg(usrset,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc):
@@ -951,7 +1083,7 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
     
     array2 = scipy.ndimage.zoom(np.dstack((image2_ds.read(3,window=window),image2_ds.read(2,window=window),image2_ds.read(1,window=window))),(scale_factor,scale_factor,1), order=1, )#
 
-    gt = A.translation(r1[0], r1[1]) *  A.scale(res, -res) * image1_ds.transform.scale(
+    gt = A.translation(r1[0], r1[1]) @  A.scale(res, -res) @ image1_ds.transform.scale(
         (image1_ds.width / image1_ds.width ), 
         (image1_ds.height / image1_ds.height ) 
     )  
@@ -1005,13 +1137,13 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
         
     if len(intersection_points)>2:        
        
-        res_diff=gpd.overlay(shapefile1, res_union_new, how='difference')
+        res_diff=gpd.overlay(shapefile1, res_union_new, how='difference', keep_geom_type=True)
 
        
         res_diff_sep = res_diff['geometry'].values[0]
         
-        res_diff_sep_gdf = gpd.GeoDataFrame(res_diff_sep)
-        res_diff_sep_gdf.columns = ['geometry']
+        res_diff_parts = list(res_diff_sep.geoms) if hasattr(res_diff_sep, "geoms") else [res_diff_sep]
+        res_diff_sep_gdf = gpd.GeoDataFrame(geometry=res_diff_parts, crs=res_diff.crs)
       
       
         res_diff_sep_gdf["area"] = res_diff_sep_gdf.area/ 10**6
@@ -1022,7 +1154,7 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
         flist=np.zeros((len(intersection_points),1))
        
         for i in range(len(intersection_points)):
-            aq=wkt.loads(points[i].wkt)    
+            aq=wkt.loads(Lpoints[i].wkt)
             flist[i]=fin.distance(aq)# 
             aw=np.argsort(flist[:,0])
         intersection_pointsN=[]
@@ -1034,14 +1166,14 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
         
         
         if len(res_diff_sep_gdf)>1:
-            res_union =gpd.overlay(shapefile1, res_union_new, how='union')
+            res_union =gpd.overlay(shapefile1, res_union_new, how='union', keep_geom_type=True)
             res_union['new_column'] = 0
             res_union_new = res_union.dissolve(by='new_column')
            
             deval = res_union_new.columns.str.contains('DN_')
             if any(deval):
                 res_union_new.loc[:,deval ]
-                res_union_new.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+                res_union_new = res_union_new.drop(res_union_new.loc[:,deval ],axis=1)
            
             del deval 
             
@@ -1049,25 +1181,25 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
             deval = res_diff.columns.str.contains('DN_')
             if any(deval):
                 res_diff.loc[:,deval ]
-                res_diff.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+                res_diff = res_diff.drop(res_union_new.loc[:,deval ],axis=1)
             
-            res_union2 =gpd.overlay(res_diff, fin, how='difference')
+            res_union2 =gpd.overlay(res_diff, fin, how='difference', keep_geom_type=True)
          
-            res_union_new=gpd.overlay(res_union_new, res_union2, how='difference') 
+            res_union_new=gpd.overlay(res_union_new, res_union2, how='difference', keep_geom_type=True)
             deval = res_union_new.columns.str.contains('DN_')
             if any(deval):
                 res_union_new.loc[:,deval ]
-                res_union_new.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+                res_union_new = res_union_new.drop(res_union_new.loc[:,deval ],axis=1)
                 
         else:
-            res_union =gpd.overlay(shapefile1, res_union_new, how='union')
+            res_union =gpd.overlay(shapefile1, res_union_new, how='union', keep_geom_type=True)
             res_union['new_column'] = 0
             res_union_new = res_union.dissolve(by='new_column')
       
             deval = res_union_new.columns.str.contains('DN_')
             if any(deval):
                 res_union_new.loc[:,deval ]
-                res_union_new.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+                res_union_new = res_union_new.drop(res_union_new.loc[:,deval ],axis=1)
            
             del deval 
             
@@ -1077,14 +1209,14 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
         gc.collect()
     #-----------------------     
     else:
-        res_union =gpd.overlay(shapefile1, res_union_new, how='union')
+        res_union =gpd.overlay(shapefile1, res_union_new, how='union', keep_geom_type=True)
         res_union['new_column'] = 0
         res_union_new = res_union.dissolve(by='new_column')
       
         deval = res_union_new.columns.str.contains('DN_')
         if any(deval):
             res_union_new.loc[:,deval ]
-            res_union_new.drop(res_union_new.loc[:,deval ],inplace=True,axis=1)
+            res_union_new = res_union_new.drop(res_union_new.loc[:,deval ],axis=1)
        
         del deval 
   
@@ -1100,7 +1232,7 @@ def find_raster_intersect_for_mosaic(raster1,raster2,mosaic_gt,res,scale_factor,
 
     del u_con,xypos1#,
     gc.collect()
-    union_gt = A.translation(r1[0], r1[1]) *  A.scale(res, -res)      
+    union_gt = A.translation(r1[0], r1[1]) @  A.scale(res, -res)
     uni_conn=np.array(uni_con)
     del uni_con
     gc.collect()
@@ -1238,6 +1370,40 @@ def image_dtype(true_bits):
         if true_bits <= storage_bits:
             return 'uint' + str(storage_bits)
 
+
+def scene_read_order(names, coords, start_scene=None):
+    """Return the order in which Step 2 adds scenes to the mosaic.
+
+    *names* are the scene file names and *coords* their upper-left corners.
+    The starting scene is *start_scene* (the ``startScene`` key in para.txt,
+    with or without ``.img``) if given, otherwise the scene whose name sorts
+    first. The other scenes follow by increasing distance from the starting
+    scene's corner; equal distances keep name order.
+    """
+    names = list(names)
+    # float32 matches the corner precision the original code used.
+    coords = np.asarray(coords, dtype='float32').reshape(len(names), 2)
+    alpha = sorted(range(len(names)), key=lambda i: names[i])
+    names = [names[i] for i in alpha]
+    coords = coords[alpha]
+    if start_scene:
+        start_scene = str(start_scene)
+        matches = [i for i, n in enumerate(names)
+                   if n == start_scene or splitext(n)[0] == start_scene]
+        if not matches:
+            raise ValueError(
+                f"startScene {start_scene!r} is not one of the input scenes: {names}")
+        start = matches[0]
+    else:
+        start = 0
+    dist = np.atleast_1d(np.squeeze(distance.cdist(coords, [coords[start]], 'euclidean')))
+    order = np.argsort(dist, kind='stable').tolist()
+    # The starting scene has distance 0; keep it first even if another scene
+    # shares its corner.
+    order.remove(start)
+    return [names[start]] + [names[i] for i in order]
+
+
 def main():
     """Run this pipeline step using the parameters in the working folder."""
     global canvas_crs, res, union_gt
@@ -1266,7 +1432,11 @@ def main():
     imgtype = image_dtype(trueBits)
     imgBits=(2**trueBits)/(2**8)
 
-    files = listdir(mypath)
+    # Sorted so that the processing order does not depend on the operating
+    # system: os.listdir() is alphabetical on Windows (where the published
+    # results were produced) but arbitrary on Linux and macOS. See
+    # scene_read_order() for how the order is built.
+    files = sorted(listdir(mypath))
     gt_two=[]
     file=[]
     gt_five=[]
@@ -1288,9 +1458,7 @@ def main():
     if len(file) < 2:
         raise ValueError("Step 2 needs at least two input .img scenes.")
 
-    dist=np.squeeze(distance.cdist( coords,[coords[0]] , 'euclidean'))# compute Euclidean distance among 2D data points
-    distIndex=np.argsort(dist) 
-    ReadOrder=[file[i] for i in distIndex.tolist()]
+    ReadOrder = scene_read_order(file, coords, datastore.get("startScene"))
     print("File processing order:", ReadOrder)
 
     allWindow=[]
@@ -1329,16 +1497,9 @@ def main():
             gc.collect()
 
             fc,fr,trueID_intersect=MakeTrueID(intersection_points,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,gt,res,scale_factor)
-            if len(trueID_intersect)==2:
-                try:
-                    data_final,data_final2,height, width=clipImg(kernel,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc)
-                    seamlinef=buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
-                except:
-                    data_final,data_final2,height, width=clipImg(11,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc)
-                    seamlinef=buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
-            else:
-                print("please check the intersection of image: " +image1_ds+' and image: '+image2_ds)
-            del  data_final,data_final2,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy
+            seamlinef=find_seamline(kernel,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc,path_method,
+                                    trueID_intersect,image1_ds,image2_ds)
+            del  imgg1_ui8_nd_gy,imgg2_ui8_nd_gy
             print('Generating seamline ...')
             x=round((gt[2]-union_gt[2])/(res/scale_factor) ) # col
             y=round((union_gt[5]-gt[5])/(res/scale_factor) ) # row
@@ -1391,12 +1552,15 @@ def main():
                 mask = np.zeros((h+2, w+2), np.uint8)
                 cv2.floodFill(im_floodfill, mask, (1,1), 0)   
 
+            require_blend_region(im_floodfill, image1_ds, image2_ds)
             num_objects, labels = cv2.connectedComponents(im_floodfill, connectivity=8)
             classN=[np.sum(labels==a) for a in range(num_objects)]
             classN_ind=np.argsort(classN) 
             classN_index=classN_ind.tolist()
             classN_index.reverse()
 
+            # Keep the flood-filled mask if no component selection below replaces it.
+            im_floodfill_f = im_floodfill
             cind=[]
             for i in classN_index:
                 if classN[i]>1000:
@@ -1424,7 +1588,7 @@ def main():
             print('Saving seamline for:"',image1_ds[:-4],'"...')
             with rasterio.open(
                 str(image1_ds[:-4])+'_seamline.img',
-                'w+',           
+                'w+', driver='HFA',           
                 height=sf.shape[0],
                 width=sf.shape[1],
                 count=1,
@@ -1445,13 +1609,13 @@ def main():
 
             with rasterio.open(
                 str(image1_ds[:-4])+'_seamline_polygon.img',
-                'w+',           
+                'w+', driver='HFA',           
                 height=mask_blurred_4chan.shape[0]*int(res/pan_res),
                 width=mask_blurred_4chan.shape[1]*int(res/pan_res),
                 count=1,
                 dtype=rasterio.float32,          
                 crs= canvas_crs,#   
-                transform= A.translation(union_gt[2], union_gt[5]) * A.scale(pan_res, -pan_res) #  
+                transform= A.translation(union_gt[2], union_gt[5]) @ A.scale(pan_res, -pan_res) #
             ) as dst:
                 dst.write(cv2.resize(mask_blurred_4chan,(mask_blurred_4chan.shape[1]*int(res/pan_res) ,mask_blurred_4chan.shape[0]*int(res/pan_res)),interpolation=cv2.INTER_NEAREST).astype(rasterio.float32), 1)        
 
@@ -1579,7 +1743,7 @@ def main():
             kwargs = cloudmask_out.meta.copy()
             kwargs.update(BIGTIFF="IF_SAFER")
 
-            cldList=glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+CLOUD_MASK_FOLDER+os.sep+'*'+image1_ds[:-4]+'*.tif')        
+            cldList=sorted(glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+CLOUD_MASK_FOLDER+os.sep+'*'+image1_ds[:-4]+'*.tif'))        
             b1=mask_blend_preprocess_for_order(cldList[0],mask_blurred_4chan,res,union_gt)     
 
             b1d=mask_blend_preprocess_for_order_loop('mosaic_cloudmask.tif',mask_blurred_4chan,res,union_gt,ReadWindow)     
@@ -1608,17 +1772,18 @@ def main():
             with open("ProcessOrder.txt", "w") as order_file:
                 order_file.write(str(ReadOrder))
             Union_gt.append(union_gt)    
-            mosaic_gt = A.translation(float(min( gt_two)), float(max( gt_five))) *  A.scale(res, -res) 
-            cloudmask_gt = A.translation(float(min( gt_two)), float(max( gt_five))) *  A.scale(res, -res) 
+            mosaic_gt = A.translation(float(min( gt_two)), float(max( gt_five))) @  A.scale(res, -res)
+            cloudmask_gt = A.translation(float(min( gt_two)), float(max( gt_five))) @  A.scale(res, -res)
 
             mosaic_out= rasterio.open(
                 'mosaic_xs.tif',
-                'w+',
+                'w+', driver='GTiff',
 
                 height= int( ( float(max( gt_five))-  canvas_y_min   )/res ),
                 width=  int( (   canvas_x_max-  float(min( gt_two)   ))/res ),
                 count=4,
                 dtype=image1_isect_array.dtype,
+                nodata=0, # outside every scene; the steps already treat 0 as no data
 
                 crs= canvas_crs,#
                 transform=mosaic_gt)
@@ -1628,7 +1793,7 @@ def main():
 
             cloudmask_out= rasterio.open(
                 'mosaic_cloudmask.tif',
-                'w+',
+                'w+', driver='GTiff',
 
                 height= int( ( float(max( gt_five))-  canvas_y_min   )/res ),
                 width=  int( (   canvas_x_max-  float(min( gt_two)   ))/res ),
@@ -1665,16 +1830,9 @@ def main():
             gc.collect()
 
             fc,fr,trueID_intersect=MakeTrueID(intersection_points,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,gt,res,scale_factor)
-            if len(trueID_intersect)==2:
-                try:
-                    data_final,data_final2,height, width=clipImg(kernel,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc)
-                    seamlinef=buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
-                except:
-                    data_final,data_final2,height, width=clipImg(11,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc)
-                    seamlinef=buildGraph(data_final,data_final2,height,width,path_method,trueID_intersect)
-            else:
-                print("please check the intersection of image: " +image1_ds+' and image: '+image2_ds)
-            del  data_final,data_final2,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy
+            seamlinef=find_seamline(kernel,imgg1_ui8_nd_gy,imgg2_ui8_nd_gy,fr,fc,path_method,
+                                    trueID_intersect,image1_ds,image2_ds)
+            del  imgg1_ui8_nd_gy,imgg2_ui8_nd_gy
             print('Generating seamline ...')
             x=round((gt[2]-union_gt[2])/(res/scale_factor) ) # col
             y=round((union_gt[5]-gt[5])/(res/scale_factor) ) # row
@@ -1730,12 +1888,15 @@ def main():
                 cv2.floodFill(im_floodfill, mask, (1,1), 0)
 
 
+            require_blend_region(im_floodfill, image1_ds, image2_ds)
             num_objects, labels = cv2.connectedComponents(im_floodfill, connectivity=8)
             classN=[np.sum(labels==i) for i in range(num_objects)]
             classN_ind=np.argsort(classN) 
             classN_index=classN_ind.tolist()
             classN_index.reverse()
 
+            # Keep the flood-filled mask if no component selection below replaces it.
+            im_floodfill_f = im_floodfill
             cind=[]
             for i in classN_index:
                 if classN[i]>1000:
@@ -1763,8 +1924,8 @@ def main():
             gc.collect()
             print('Saving "',image1_ds[:-4],'+',image2_ds[:-4],'"seamline ...')
             with rasterio.open(
-                str(image1_ds[:-4])+str(image2_ds[:-4])+'_sl.img',
-                'w+',           
+                str(image1_ds[:-4])+str(image2_ds[:-4])+'_seamline.img',
+                'w+', driver='HFA',           
                 height=sf.shape[0],
                 width=sf.shape[1],
                 count=1,
@@ -1779,13 +1940,13 @@ def main():
 
             with rasterio.open(
                 str(image1_ds[:-4])+str(image2_ds[:-4])+'_seamline_polygon.img',
-                'w+',           
+                'w+', driver='HFA',           
                 height=mask_blurred_4chan.shape[0]*int(res/pan_res),
                 width=mask_blurred_4chan.shape[1]*int(res/pan_res),
                 count=1,
                 dtype=rasterio.float32,          
                 crs= canvas_crs,#Initialize from a named CRS            
-                transform= A.translation(union_gt[2], union_gt[5]) * A.scale(pan_res, -pan_res) #  union_gt,
+                transform= A.translation(union_gt[2], union_gt[5]) @ A.scale(pan_res, -pan_res) #  union_gt,
             ) as dst:
                 dst.write(cv2.resize(mask_blurred_4chan,(mask_blurred_4chan.shape[1]*int(res/pan_res) ,mask_blurred_4chan.shape[0]*int(res/pan_res)),interpolation=cv2.INTER_NEAREST).astype(rasterio.float32), 1)        
 
@@ -1887,9 +2048,9 @@ def main():
             mosaic_out.close()
 
 
-            cldList=glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+CLOUD_MASK_FOLDER+os.sep+'*'+image1_ds[:-4]+'*.tif')        
+            cldList=sorted(glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+CLOUD_MASK_FOLDER+os.sep+'*'+image1_ds[:-4]+'*.tif'))        
             b1=mask_blend_preprocess_for_order(cldList[0],mask_blurred_4chan,res,union_gt)
-            cldList=glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+CLOUD_MASK_FOLDER+os.sep+'*'+image2_ds[:-4]+'*.tif')
+            cldList=sorted(glob.glob(''.join(str(pathlib.Path().absolute()))+os.sep+CLOUD_MASK_FOLDER+os.sep+'*'+image2_ds[:-4]+'*.tif'))
             b1d=mask_blend_preprocess_for_order(cldList[0],mask_blurred_4chan,res,union_gt)
 
 

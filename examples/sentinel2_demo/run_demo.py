@@ -17,6 +17,7 @@ import argparse
 import json
 import pathlib
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.request
@@ -27,6 +28,7 @@ from rasterio.enums import Resampling
 from rasterio.features import geometry_mask
 from rasterio.transform import from_origin
 from rasterio.vrt import WarpedVRT
+from rasterio.windows import from_bounds
 from scipy.ndimage import binary_dilation
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -42,10 +44,12 @@ AOI = (200000, 2661000, 222000, 2683000)
 # (centre x, centre y, width, height in metres) that imitates the footprint of
 # an orthorectified satellite swath. Neighbouring strips overlap by about 3 km,
 # and their boundaries cross at two points, where each seamline starts and ends.
+# Step 2 starts from the scene whose name sorts first, so the middle strip is
+# a0000001: the mosaic grows from the centre (middle, then east, then west).
 PRIMARY = [
-    ("a0000001", "S2B_51QTG_20231126_0_L2A", (205500, 2672000, 8000, 18000)),
-    ("a0000003", "S2A_51QTG_20231022_0_L2A", (210500, 2672500, 8000, 16000)),
-    ("a0000005", "S2A_51QTG_20230922_0_L2A", (215500, 2671500, 8000, 17000)),
+    ("a0000003", "S2B_51QTG_20231126_0_L2A", (205500, 2672000, 8000, 18000)),   # west
+    ("a0000001", "S2A_51QTG_20231022_0_L2A", (210500, 2672500, 8000, 16000)),   # middle
+    ("a0000005", "S2A_51QTG_20230922_0_L2A", (215500, 2671500, 8000, 17000)),   # east
 ]
 TILT_DEG = 8
 # Mostly clear scenes covering the whole area, used to fill clouds in Step 4.
@@ -120,13 +124,30 @@ def inside(corners, bounds, res):
     return geometry_mask([polygon], (height, width), transform, invert=True)
 
 
+def ssl_context():
+    """HTTPS context with the system certificates plus certifi's bundle.
+
+    certifi is installed with rasterio. Adding it lets the catalogue requests
+    work on Pythons without a usable certificate store, such as the python.org
+    macOS installer before its "Install Certificates" step, while keeping any
+    certificates the system adds (for example a company proxy's).
+    """
+    context = ssl.create_default_context()
+    try:
+        import certifi
+    except ImportError:
+        return context
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 def prepare_scene(name, item_id, rect, xs_dir, mask_dir, pan_dir):
     print(f"  {name} <- {item_id}")
     if rect == AOI:
         corners, bounds = None, AOI
     else:
         corners, bounds = footprint(*rect)
-    item = json.load(urllib.request.urlopen(STAC_ITEM.format(item_id)))
+    item = json.load(urllib.request.urlopen(STAC_ITEM.format(item_id), context=ssl_context()))
     assets = item["assets"]
     # Processing baseline 04.00+ adds 1000 to every DN; Earth Search may already have removed it.
     props = item["properties"]
@@ -176,6 +197,14 @@ def download(data):
     write(data / "land_sea_mask.tif", np.ones((h, w), np.uint8), AOI, XS_RES, "GTiff")
 
 
+def missing_data(data):
+    """Files that download() writes into *data* and that are not there."""
+    needed = [data / "scenes" / f"{name}.img" for name, _, _ in PRIMARY]
+    needed += [data / "candidates" / f"{name}.img" for name, _, _ in CANDIDATES]
+    needed.append(data / "land_sea_mask.tif")
+    return [f for f in needed if not f.exists()]
+
+
 def set_up_steps(work, data):
     """Create fresh step folders, laid out as described in the main README."""
     s2, s3, s4 = work / "step2", work / "step3", work / "step4"
@@ -220,7 +249,8 @@ def write_configs(work):
 
 
 def run_step(script, cwd):
-    print(f"\n=== Running {script} in {cwd} ===")
+    # Flush, so the header comes before the step's output when stdout is a file or CI log.
+    print(f"\n=== Running {script} in {cwd} ===", flush=True)
     subprocess.run([sys.executable, str(REPO / script)], cwd=cwd, check=True)
 
 
@@ -230,10 +260,60 @@ def copy_matching(src, dst, patterns):
             shutil.copy(f, dst)
 
 
+def check_results(s4):
+    """Summarise Step 4's results in *s4* (the Step 4 folder after a run).
+
+    Returns a dict with
+      ``fill_fraction``: share of the cloud pixels in ``mosaic_cloudmask_raw.tif``
+          (value 1) that are no longer marked as unfilled cloud in
+          ``mosaic_cloudmask.tif``;
+      ``zero_pixels``: pixels inside the mosaic footprint (every band non-zero
+          before Step 4) and inside the land/sea mask where ``mosaic_xs.tif``
+          has a 0 (no data) in some band after Step 4;
+      ``outside_pixels``: pixels outside every scene (0 in every band before
+          Step 4) that have data in ``mosaic_xs.tif`` or ``mosaic_pan.tif``
+          after Step 4 (Pan pixels counted on the Pan grid).
+    """
+    with rasterio.open(s4 / "mosaic_cloudmask_raw.tif") as src:
+        cloud_before = src.read(1) == 1
+    with rasterio.open(s4 / "mosaic_cloudmask.tif") as src:
+        cloud_after = src.read(1) == 1
+    with rasterio.open(s4 / "mosaic_xs_raw.tif") as src:
+        footprint = np.all(src.read() > 0, axis=0)
+    with rasterio.open(s4 / "mosaic_xs.tif") as src:
+        after = src.read()
+        holes = np.any(after == 0, axis=0)
+        bounds, shape = src.bounds, src.shape
+    with rasterio.open(s4 / "mosaic_xs_raw.tif") as src:
+        outside = np.all(src.read() == 0, axis=0)
+    outside_pixels = int((outside & np.any(after > 0, axis=0)).sum())
+    with rasterio.open(s4 / "mosaic_pan_raw.tif") as raw, rasterio.open(s4 / "mosaic_pan.tif") as src:
+        outside_pixels += int(((raw.read(1) == 0) & (src.read(1) > 0)).sum())
+    # The land/sea mask may cover a larger area than the mosaic: read it on the
+    # mosaic's grid (outside the mask counts as sea).
+    with rasterio.open(s4 / "land_sea_mask.tif") as src:
+        window = from_bounds(*bounds, transform=src.transform)
+        land = src.read(1, window=window, out_shape=shape, boundless=True, fill_value=0) > 0
+    clouds = int(cloud_before.sum())
+    return {
+        "fill_fraction": 1 - float(cloud_after.sum()) / clouds if clouds else 1.0,
+        "zero_pixels": int((holes & footprint & land).sum()),
+        "outside_pixels": outside_pixels,
+    }
+
+
+# The demo fills roughly three quarters of the cloudy area; --check fails below this.
+MIN_FILL_FRACTION = 0.65
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workdir", default="demo_output", type=pathlib.Path)
     parser.add_argument("--skip-download", action="store_true")
+    parser.add_argument("--check", action="store_true",
+                        help=f"exit with an error if less than {MIN_FILL_FRACTION:.0%}% of the cloudy area "
+                             "is filled, the final XS mosaic has no-data pixels inside the scenes on land, "
+                             "or Step 4 wrote pixels outside the scenes")
     args = parser.parse_args()
     work = args.workdir.resolve()
     s2, s3, s4 = work / "step2", work / "step3", work / "step4"
@@ -241,6 +321,9 @@ def main():
     data = work / "data"
     if not args.skip_download:
         download(data)
+    elif missing_data(data):
+        sys.exit(f"--skip-download: no downloaded data in {data} (looked for {missing_data(data)[0]}). "
+                 "Rerun without --skip-download, or give the --workdir used for the download.")
     set_up_steps(work, data)
     write_configs(work)
 
@@ -260,6 +343,23 @@ def main():
     print(f"\nDone. Final products are in {s4}:")
     for f in ("mosaic_xs.tif", "mosaic_pan.tif", "mosaic_cloudmask.tif"):
         print("  ", s4 / f)
+
+    result = check_results(s4)
+    print(f"\nCloudy area filled: {result['fill_fraction']:.0%}; "
+          f"no-data pixels inside the scenes on land: {result['zero_pixels']}; "
+          f"pixels written outside the scenes: {result['outside_pixels']}")
+    if args.check:
+        problems = []
+        if result["fill_fraction"] < MIN_FILL_FRACTION:
+            problems.append(f"filled {result['fill_fraction']:.0%} of the cloudy area, "
+                            f"expected at least {MIN_FILL_FRACTION:.0%}")
+        if result["zero_pixels"]:
+            problems.append(f"{result['zero_pixels']} no-data (0) pixels inside the scenes on land")
+        if result["outside_pixels"]:
+            problems.append(f"{result['outside_pixels']} pixels written outside the scenes")
+        if problems:
+            sys.exit("Demo check failed: " + "; ".join(problems))
+        print("Demo check passed.")
 
 
 if __name__ == "__main__":

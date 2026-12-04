@@ -13,14 +13,17 @@ authors:
     orcid: "https://orcid.org/0009-0008-5863-3229"
   - family-names: Tseng
     given-names: Kuo-Hsin
+    orcid: "https://orcid.org/0000-0003-3581-076X"
   - family-names: Tsai
     given-names: Fuan
+    orcid: "https://orcid.org/0000-0001-8273-083X"
   - family-names: Liu
     given-names: Chian-Liang
   - family-names: Lo
     given-names: Chi-Chuan
   - family-names: Moortgat
     given-names: Joachim
+    orcid: "https://orcid.org/0000-0002-0259-3597"
 preferred-citation:
   type: article
   title: "A novel approach to automated cloud removal and seamless multisensor satellite image mosaicking"

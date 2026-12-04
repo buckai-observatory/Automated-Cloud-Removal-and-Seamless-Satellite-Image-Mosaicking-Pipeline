@@ -102,6 +102,58 @@ def test_candidate_scores_without_cloud_patches(step4, scene_pool):
     assert score_pool(step4, scene_pool(1, 0)).shape == (1, 0)
 
 
+@pytest.mark.parametrize("sea_value", [0, 80, 254])
+def test_coastal_score_compares_the_same_land_pixels(step4, scene_pool, sea_value):
+    pool = scene_pool(1, 1)
+    land = np.ones((64, 64), np.uint8)
+    land[:, 32:] = 0
+    pool.write_raster(pool.root / "land.tif", land)
+    candidate = pool.mosaic.copy()
+    candidate[:, land == 0] = sea_value
+    pool.write_raster(pool.candidates / pool.candidate_files[0], candidate)
+
+    assert score_pool(step4, pool)[0, 0] == pytest.approx(1)
+
+    # A difference on land still affects ranking after masking the sea.
+    candidate[:, land == 1] = 100
+    pool.write_raster(pool.candidates / pool.candidate_files[0], candidate)
+    assert score_pool(step4, pool)[0, 0] < 1
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_unreadable_candidate_is_rejected_without_losing_other_scores(step4, scene_pool, missing):
+    pool = scene_pool(2, 2)
+    candidate = pool.candidates / pool.candidate_files[0]
+    if missing:
+        candidate.unlink()
+    else:
+        candidate.write_bytes(b"not a raster")
+    scores = score_pool(step4, pool)
+    np.testing.assert_array_equal(scores[0], -1)
+    np.testing.assert_allclose(scores[1], 1)
+
+    excluded = score_pool(step4, pool, ("['scene_000.img']",))
+    np.testing.assert_array_equal(excluded[0], -2)
+    np.testing.assert_allclose(excluded[1], 1)
+
+@pytest.mark.parametrize("col,row", [(0, 0), (16, 0), (0, 16), (16, 16)])
+@pytest.mark.parametrize("partial", [False, True])
+def test_overlap_penalty_is_independent_of_patch_origin(step4, scene_pool, col, row, partial):
+    """Only incomplete candidate coverage incurs the partial-overlap penalty."""
+    from rasterio.transform import from_origin
+
+    pool = scene_pool(1, 1)
+    patch = np.zeros((32, 32), np.uint8)
+    patch[8:16, 8:16] = 1
+    pool.write_raster(pool.patches / pool.cloud_files[0], patch,
+                      from_origin(1000 + col * 60, 10000 - row * 60, 60, 60))
+    if partial:
+        pool.write_raster(pool.candidates / pool.candidate_files[0],
+                          pool.mosaic[:, :, :col + 24])
+
+    expected = 0.95 if partial else 1.0
+    assert score_pool(step4, pool)[0, 0] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("case,expected", [
     ("zero", -3), ("sea", -3), ("no_overlap", -1), ("missing_bands", -1),
     ("excluded", -2), ("excluded_zero", -2), ("partial_overlap", 0.95),
@@ -277,3 +329,78 @@ def test_seamless_clone_ignores_mosaic_nodata(step4):
     assert not np.any(out[inside] == 0)
     assert abs(out[inside].mean() - src[inside].mean()) < 3
     np.testing.assert_array_equal(out[~inside & ~nodata], dst[~inside & ~nodata])
+
+
+def test_poisson_zeros_are_raised_where_the_candidate_has_data(step4):
+    """An 8-bit seamlessClone that undershoots clips to 0; that must not become nodata (#51)."""
+    import cv2
+
+    src = np.full((40, 40, 3), 100, np.uint8)
+    src[18:22, 18:22] = 1              # deep, sharp dip; the candidate still has data
+    dst = np.full((40, 40, 3), 20, np.uint8)  # dark mosaic around the patch
+    mask = np.zeros((40, 40), np.uint8)
+    mask[10:30, 10:30] = 255
+    region = mask == 255
+    blended = np.moveaxis(cv2.seamlessClone(src, dst, mask, (20, 20), cv2.NORMAL_CLONE), 2, 0).astype(float)
+    assert np.any(blended[:, region] == 0)  # the clone clipped to 0
+
+    candidate = np.moveaxis(src, 2, 0).astype(np.uint16) * 16
+    candidate[0] = 0                   # a band without data in the candidate stays 0
+    before = blended.copy()
+    step4.raise_clipped_zeros(blended, candidate, region)
+
+    raised = (before == 0) & (candidate > 0) & region
+    assert raised.any()
+    np.testing.assert_array_equal(blended[raised], 1)
+    np.testing.assert_array_equal(blended[~raised], before[~raised])
+    assert np.all(blended[0][before[0] == 0] == 0)
+
+
+# --- Follow-ups to #76 and #84 ------------------------------------------------
+
+@pytest.mark.parametrize("name, pan", [
+    ("A0000001.img", "A0000002"),
+    ("a0000101.img", "a0000102"),
+    ("A1000101.img", "A1000102"),   # scene number not starting with 0 (#82)
+    ("a1234567.img", "a1234568"),
+])
+def test_pan_counterpart_reads_all_seven_digits(step4, name, pan):
+    assert step4.pan_counterpart(name) == pan
+
+
+def _write_scene(path):
+    import rasterio
+    from rasterio.transform import from_origin
+    with rasterio.open(path, "w", driver="GTiff", height=2, width=2, count=1, dtype="uint8",
+                       crs="EPSG:3826", transform=from_origin(0, 2, 1, 1)) as dst:
+        dst.write(np.ones((1, 2, 2), np.uint8))
+
+
+def test_readable_candidates_skip_hidden_and_unreadable_files(step4, tmp_path, caplog):
+    _write_scene(tmp_path / "a0000101.img")
+    (tmp_path / "a0000103.img").write_text("not a raster")
+    (tmp_path / "._a0000101.img").write_bytes(b"\x00\x05\x16\x07")   # macOS AppleDouble file
+    (tmp_path / "notes.txt").write_text("not a scene")
+    with caplog.at_level("WARNING"):
+        assert step4.readable_candidates(str(tmp_path)) == ["a0000101.img"]
+    assert "a0000103.img" in caplog.text
+    assert "._a0000101.img" not in caplog.text
+
+
+def test_step4_stops_when_no_candidate_can_be_opened(step4, tmp_path):
+    (tmp_path / "a0000101.img").write_text("not a raster")
+    (tmp_path / "a0000103.img").write_text("not a raster")
+    with pytest.raises(RuntimeError, match="None of the 2 candidate scenes"):
+        step4.readable_candidates(str(tmp_path))
+
+
+def test_empty_candidate_folder_is_left_to_step4(step4, tmp_path):
+    assert step4.readable_candidates(str(tmp_path)) == []
+
+
+def test_main_uses_the_candidate_and_pan_name_helpers(step4):
+    import inspect
+    source = inspect.getsource(step4.main)
+    assert "readable_candidates(candidate_img_path)" in source
+    assert "pan_counterpart(fName)" in source
+    assert "find('0')" not in source

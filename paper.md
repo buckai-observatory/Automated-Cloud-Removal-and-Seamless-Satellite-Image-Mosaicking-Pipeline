@@ -13,21 +13,24 @@ authors:
     affiliation: "1, 2"
     corresponding: true
   - name: Kuo-Hsin Tseng
+    orcid: 0000-0003-3581-076X
     affiliation: 2
   - name: Fuan Tsai
+    orcid: 0000-0001-8273-083X
     affiliation: 2
   - name: Chian-Liang Liu
     affiliation: 2
   - name: Chi-Chuan Lo
     affiliation: 2
   - name: Joachim Moortgat
+    orcid: 0000-0002-0259-3597
     affiliation: 1
 affiliations:
   - name: School of Earth Sciences, The Ohio State University, Columbus, OH, USA
     index: 1
   - name: Center for Space and Remote Sensing Research, National Central University, Taoyuan, Taiwan
     index: 2
-date: 15 October 2026
+date: 25 November 2026
 bibliography: paper.bib
 ---
 
@@ -113,8 +116,9 @@ overlap is too large to search. Step 2 instead downsamples the overlap by a
 user-set factor (`resampleTo`, typically 5) and erodes the valid area with a
 shrink kernel. It then builds a NetworkX graph only over pixels that are valid
 in both scenes. Edge weights are inverse local intensity differences in both
-images (four cost functions, `a6`, `a7`, `a6c` and `a7c`, are selectable). The
-cheapest path therefore follows strong edges such as rivers, roads and field
+images (six cost functions are selectable: `a6`, `a7`, `a6c` and `a7c`, and
+`a6c_int` and `a7c_int`, which use the same formulas without 8-bit
+wraparound). The cheapest path therefore follows strong edges such as rivers, roads and field
 boundaries, where a seam is least visible. Start and end nodes come from the
 geometric intersection of the two scenes' footprint boundaries, which handles
 irregular, non-rectangular swaths. The trade-off is a coarser seamline in
@@ -152,7 +156,10 @@ start at Step 2. Steps 2–4 are Python and run on Windows, macOS and Linux; on
 Windows, Step 2 can still use the original compiled boundary-mask tool, and
 elsewhere it uses an equivalent Python implementation. Step 4 requires
 OpenCV < 4.11, because later versions of `seamlessClone` no longer transfer the
-source texture; a unit test guards against this.
+source texture; a unit test guards against this. `seamlessClone` also works on
+8-bit images, so Step 4 blends each patch at 8-bit precision: filled pixels are
+quantised to 1/256 of the sensor's dynamic range (steps of 16 DN for 12-bit
+data). Pixels outside cloud patches keep their full bit depth.
 
 # Research impact statement
 
@@ -165,11 +172,16 @@ overlapping regions stayed below 11.7% of the 12-bit dynamic range. The same
 code also mosaicked Pléiades scenes without modification beyond parameters.
 The original imagery cannot be redistributed, so the repository includes a
 demonstration that downloads free Sentinel-2 imagery of the same region and
-runs Steps 2–4 end to end in a few minutes; on it, Step 4 fills roughly three
-quarters of the cloud-covered area. The repository also includes the full
-four-step workflow, parameter templates, step-by-step documentation, a
-troubleshooting guide and a unit-test suite run in continuous integration on
-Linux and Windows.
+runs Steps 2–4 end to end in a few minutes. On these data, Step 4 fills about
+three quarters of the cloud-covered area. Two Jupyter notebooks explain each
+step with figures and open in Google Colab without a local installation. The
+first runs the demonstration. The second uses geoai-datacubes
+[@moortgat2026geoai] to select an area and Sentinel-2 acquisitions over
+Columbus, Ohio, and runs Steps 2–4 on them. A lock file for the pixi package
+manager fixes the versions of all dependencies. Continuous integration installs
+from this lock file and runs the unit tests and the demonstration on Linux,
+Windows and macOS (Intel and Apple silicon). The repository also includes
+parameter templates, step-by-step documentation and a troubleshooting guide.
 
 # AI usage disclosure
 

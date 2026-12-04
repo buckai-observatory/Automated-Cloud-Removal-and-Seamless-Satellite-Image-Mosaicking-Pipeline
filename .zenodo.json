@@ -4,11 +4,11 @@
   "description": "An end-to-end, largely automated pipeline that turns orthorectified multispectral and panchromatic satellite scenes into a single color-balanced, seamless, cloud-filled mosaic, together with a mosaic-wide cloud mask. Steps: radiometric normalization, sparse-graph seamline optimization and mosaicking, panchromatic mosaicking, and SSIM-guided cloud filling with Poisson blending.",
   "creators": [
     {"name": "Hsu, Hsiao-Jou", "orcid": "0009-0008-5863-3229", "affiliation": "School of Earth Sciences, The Ohio State University"},
-    {"name": "Tseng, Kuo-Hsin", "affiliation": "Center for Space and Remote Sensing Research, National Central University"},
-    {"name": "Tsai, Fuan", "affiliation": "Center for Space and Remote Sensing Research, National Central University"},
+    {"name": "Tseng, Kuo-Hsin", "orcid": "0000-0003-3581-076X", "affiliation": "Center for Space and Remote Sensing Research, National Central University"},
+    {"name": "Tsai, Fuan", "orcid": "0000-0001-8273-083X", "affiliation": "Center for Space and Remote Sensing Research, National Central University"},
     {"name": "Liu, Chian-Liang", "affiliation": "Center for Space and Remote Sensing Research, National Central University"},
     {"name": "Lo, Chi-Chuan", "affiliation": "Center for Space and Remote Sensing Research, National Central University"},
-    {"name": "Moortgat, Joachim", "affiliation": "School of Earth Sciences, The Ohio State University"}
+    {"name": "Moortgat, Joachim", "orcid": "0000-0002-0259-3597", "affiliation": "School of Earth Sciences, The Ohio State University"}
   ],
   "license": "MIT",
   "keywords": ["remote sensing", "satellite imagery", "cloud removal", "image mosaicking", "seamline optimization", "Python"],

@@ -5,8 +5,12 @@ This script copies them into site/_build/, with
   * README.md as the home page, the README of each pipeline step and of the
     Sentinel-2 demo as one page each, every docs/*.md as one page, and
     CONTRIBUTING.md under "Project";
+  * each notebooks/*.ipynb as one page, rendered from its saved outputs
+    (Quarto does not execute it);
   * links rewritten: links between site pages point to the site, and links to
     any other file of the repository point to that file on GitHub;
+  * a navbar link to the CloudPeel explorer, which the workflow copies into
+    cloudpeel/ after rendering (it is a static site of its own);
   * at the top of each page, a link back to the same file on GitHub (and, for
     a notebook, a link to open it in Colab);
   * a generated _quarto.yml, including the quartodoc configuration of the API
@@ -14,8 +18,10 @@ This script copies them into site/_build/, with
     scripts into api/ (read statically; nothing is imported or run).
 New files in docs/ appear on the site and in its navbar without further
 changes.
+Source Markdown and generated text files use UTF-8 on every platform.
 
-Usage (from the repository root, with quartodoc installed):
+Usage (from the repository root, after `pip install "quartodoc>=0.10" "griffe<2"`
+as in .github/workflows/site.yml; quartodoc 0.11 does not work with griffe 2):
     python3 site/build_site.py
     cd site/_build
     PYTHONPATH=../../step2_mosaic:../../step3_pan_mosaic:../../step4_cloud_removal python -m quartodoc build
@@ -40,7 +46,8 @@ STEPS = {
     "step3_pan_mosaic/README.md": ("step3_pan_mosaic.md", "Step 3: Pan mosaic"),
     "step4_cloud_removal/README.md": ("step4_cloud_removal.md", "Step 4: cloud filling"),
 }
-DEMO = {"examples/sentinel2_demo/README.md": ("sentinel2_demo.md", "Sentinel-2 demo")}
+DEMO = {"examples/sentinel2_demo/README.md": ("sentinel2_demo.md", "Sentinel-2 demo"),
+        "examples/cloudpeel/README.md": ("cloudpeel_readme.md", "CloudPeel explorer (how it is made)")}
 PROJECT = {"CONTRIBUTING.md": "Contributing"}   # project files -> navbar names
 PAGES = {"README.md": "index.md"}
 for source, (target, _) in {**STEPS, **DEMO}.items():
@@ -50,7 +57,16 @@ for f in sorted((REPO / "docs").glob("*.md")):
 for name in PROJECT:
     if (REPO / name).exists():
         PAGES[name] = name
-ASSETS = []                                            # copied into the site as they are
+ASSETS = ["docs/paper"]                                # copied into the site as they are (the open-access paper PDF)
+NOTEBOOK_NAMES = {"sentinel2_walkthrough": "Walkthrough notebook",
+                  "your_own_area_columbus": "Your own area (Columbus, Ohio)"}   # navbar names; default: file stem
+
+
+def notebooks() -> dict:
+    """notebooks/*.ipynb of the repository -> navbar names. Each is rendered from
+    its saved outputs (Quarto does not execute it) as one page."""
+    return {f"notebooks/{f.name}": NOTEBOOK_NAMES.get(f.stem, f.stem)
+            for f in sorted((REPO / "notebooks").glob("*.ipynb"))}
 
 # API reference: one section per module, listing its public functions and
 # classes. quartodoc renders them from the docstrings.
@@ -86,6 +102,8 @@ def resolve(target: str, source: str) -> str:
     here = Path(PAGES[source]).parent
     if repo_path in PAGES:
         url = os.path.relpath(site_name(PAGES[repo_path]), here)
+    elif repo_path in notebooks():
+        url = os.path.relpath(repo_path[:-len(".ipynb")] + ".html", here)
     elif any(repo_path == a or repo_path.startswith(a + "/") for a in ASSETS):
         url = os.path.relpath(repo_path, here)
     elif (REPO / repo_path).is_dir():
@@ -113,10 +131,17 @@ def relink(text: str, source: str) -> str:
     return LINK.sub(one, text)
 
 
+HOME_LINK = re.compile(re.escape(SITE_URL) + r"[)>]")
+
+
+def drop_home_links(text: str) -> str:
+    """Remove the lines that link to the site's home page: the site does not link
+    to itself. Links to other pages of the site, such as CloudPeel, are kept."""
+    return "\n".join(l for l in text.splitlines() if not HOME_LINK.search(l)) + "\n"
+
+
 def md_page(source: str) -> tuple[str, str]:
-    text = (REPO / source).read_text()
-    # the home page does not link to itself
-    text = "\n".join(l for l in text.splitlines() if SITE_URL not in l) + "\n"
+    text = drop_home_links((REPO / source).read_text(encoding="utf-8"))
     m = H1.search(text)
     title = m.group(1).strip() if m else Path(source).stem
     if m:
@@ -148,13 +173,17 @@ def main():
         dst = OUT / target
         dst.parent.mkdir(parents=True, exist_ok=True)
         title, body = md_page(source)
-        dst.write_text(body)
+        dst.write_text(body, encoding="utf-8")
         if source in PROJECT:
             project.append((target, PROJECT[source]))
         elif source in STEPS or source in DEMO:
             steps.append((target, {**STEPS, **DEMO}[source][1]))
         else:
             docs.append((target, "Home" if target == "index.md" else title))
+    for nb, name in notebooks().items():
+        (OUT / nb).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / nb, OUT / nb)
+        docs.append((nb, name))
     for a in ASSETS:
         if (REPO / a).exists():
             shutil.copytree(REPO / a, OUT / a)
@@ -162,7 +191,7 @@ def main():
     # quartodoc writes the sidebar on `quartodoc build`; an empty one lets
     # `quarto render` run on its own as well
     (OUT / "api").mkdir()
-    (OUT / "api" / "_sidebar.yml").write_text("website:\n  sidebar: []\n")
+    (OUT / "api" / "_sidebar.yml").write_text("website:\n  sidebar: []\n", encoding="utf-8")
     doc_items = "\n".join(f"      - href: {t}\n        text: \"{n}\"" for t, n in docs)
     step_items = "\n".join(f"          - href: {t}\n            text: \"{n}\"" for t, n in steps)
     project_items = "\n".join(f"          - href: {t}\n            text: \"{n}\"" for t, n in project)
@@ -186,6 +215,8 @@ website:
 {step_items}
       - href: api/index.qmd
         text: "API reference"
+      - href: {SITE_URL}cloudpeel/
+        text: "CloudPeel explorer"
       - text: "Project"
         menu:
 {project_items}
@@ -204,7 +235,7 @@ format:
     css: styles.css
     toc: true
 
-""" + quartodoc_yaml())
+""" + quartodoc_yaml(), encoding="utf-8")
     print(f"wrote {len(docs) + len(steps) + len(project)} pages to {OUT}")
 
 

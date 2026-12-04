@@ -1,9 +1,5 @@
 # Contributors
 
-<!-- DRAFT for issue #8: every role below must be confirmed by the
-     person it describes before this is merged. Delete this comment once
-     all authors have signed off. -->
-
 Roles in the *software* (design, implementation, testing, supervision,
 data, review). Paper authors are listed in the order of `paper.md`. Roles
 in the underlying research follow the CRediT statement of Hsu et al.
@@ -17,7 +13,11 @@ in the underlying research follow the CRediT statement of Hsu et al.
   Director, BuckAI Observatory. Supervision of the open-source release;
   repository transfer to `buckai-observatory` (#22); documentation website
   (#23); Step 2 seamline clean-up and docstrings (#24, #25, #29); GDAL
-  calls without a shell (#30); code review and issue reports. Research
+  calls without a shell (#30); the same scene order on every operating
+  system (#97); the locked pixi environment and CI on macOS, Windows and
+  Linux (#103); the Sentinel-2 walkthrough and Columbus notebooks (#99,
+  #105); Step 3 and Step 4 fixes (#96, #102); paper updates (#98, #106);
+  code review and issue reports. Research
   paper: writing – review & editing.
 - **Tseng, Kuo-Hsin** — Center for Space and Remote Sensing Research,
   National Central University. Supervision of the research behind the
@@ -36,8 +36,10 @@ in the underlying research follow the CRediT statement of Hsu et al.
   developer: conceptualization, methodology and implementation of the
   four-step pipeline (colour balancing, seamline mosaicking, Pan mosaic
   update, cloud removal by Poisson blending); data curation, validation
-  and visualization; configuration and documentation; bug fixes (#9–#12,
-  #38, #43).
+  and visualization; configuration and documentation; bug fixes and new-user
+  fixes (#9–#12, #38, #43, #45, #54–#68, #71, #92, #93, #101, #104); CloudPeel,
+  the web explorer of the results (#63, #110, #111); notebook text and
+  pixi tasks (#112, #113).
 - **Lo, Chi-Chuan** — Center for Space and Remote Sensing Research,
   National Central University. Visualization.
 

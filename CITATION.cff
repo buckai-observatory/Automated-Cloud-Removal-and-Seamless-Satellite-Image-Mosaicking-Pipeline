@@ -3,8 +3,8 @@ message: "If you use this software, please cite the accompanying paper."
 title: "Automated Cloud Removal and Seamless Satellite Image Mosaicking Pipeline"
 type: software
 license: MIT
-version: 1.1.0
-date-released: "2026-10-15"
+version: 1.2.0
+date-released: "2026-12-17"
 doi: "10.5281/zenodo.23404699"
 repository-code: "https://github.com/buckai-observatory/Automated-Cloud-Removal-and-Seamless-Satellite-Image-Mosaicking-Pipeline"
 authors:

@@ -37,7 +37,7 @@ in the underlying research follow the CRediT statement of Hsu et al.
   four-step pipeline (colour balancing, seamline mosaicking, Pan mosaic
   update, cloud removal by Poisson blending); data curation, validation
   and visualization; configuration and documentation; bug fixes and new-user
-  fixes (#9–#12, #38, #43, #45, #54–#68, #71, #92, #93, #101, #104); CloudPeel,
+  fixes (#9–#12, #38, #43, #45, #54–#56, #60–#68, #71, #92, #93, #101, #104); CloudPeel,
   the web explorer of the results (#63, #110, #111); notebook text and
   pixi tasks (#112, #113).
 - **Lo, Chi-Chuan** — Center for Space and Remote Sensing Research,

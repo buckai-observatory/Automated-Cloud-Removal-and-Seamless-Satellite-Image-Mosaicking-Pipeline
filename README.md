@@ -125,6 +125,17 @@ mosaic-step4 path/to/step4_folder   # reads para_cld.txt
 
 The folder must be prepared as for `python step*.py` (Step 2 also needs `NSPO_GRID_vectorization/` there). Running `run.bat` or `python step*.py` inside each folder works as before.
 
+**Notebooks.** pixi's `notebook` environment and the notebooks' Colab set-up
+cells install everything the notebooks need. With the conda, venv or
+`pip install .` routes above, also install JupyterLab. The
+[Columbus notebook](notebooks/your_own_area_columbus.ipynb) also needs
+[geoai-datacubes](https://github.com/buckai-observatory/geoai-datacubes),
+which `requirements.txt` does not include:
+
+```bash
+pip install jupyterlab "geoai-datacubes>=1.1"
+```
+
 ## Requirements
 
 - **Python 3.10+** with the packages in `requirements.txt` (Steps 2–4 run on Windows, macOS and Linux)
